@@ -65,6 +65,7 @@ enum LiveTest {
             let tap = try ProcessTap(target: .pids([player.processIdentifier]), processes: processes)
             print("Tapping afplay → \(tap.outputDeviceName) at \(Int(tap.sampleRate)) Hz")
             let engine = LiveEngine(tap: tap, backend: backend)
+            defer { engine.waitForWorker() }
             let recording = RingBuffer(channels: 2, capacity: Int(tap.sampleRate * (seconds + 20)))
             engine.recording = recording
             engine.silenceOutput = true
@@ -78,7 +79,9 @@ enum LiveTest {
             var recorded: [[Float]] = [[], []]
             let started = Date()
             var maxLatency = 0.0
-            while player.isRunning || Date().timeIntervalSince(started) < seconds + 2 + 6 {
+            var underruns = 0
+            // Adaptive buffering can extend playback beyond the original six-second capture tail.
+            while player.isRunning || Date().timeIntervalSince(started) < seconds + 2 + max(6, maxLatency + 2) {
                 usleep(100_000)
                 let block = recording.readAll()
                 if !block.isEmpty { recorded[0] += block[0]; recorded[1] += block[1] }
@@ -89,8 +92,12 @@ enum LiveTest {
                     return 1
                 }
                 let stats = engine.stats
+                if stats.underruns > underruns {
+                    print(String(format: "Underrun at %.2f s (model step %d ms)", Date().timeIntervalSince(started),
+                                 stats.chunkMilliseconds))
+                    underruns = stats.underruns
+                }
                 if stats.playing { maxLatency = max(maxLatency, stats.latency) }
-                if !player.isRunning && Date().timeIntervalSince(started) > seconds + 2 + 6 { break }
             }
             let stats = engine.stats
             engine.stop()

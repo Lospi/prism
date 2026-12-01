@@ -95,6 +95,27 @@ nonisolated final class RingBuffer: @unchecked Sendable {
         return blocks
     }
 
+    /// Reads into caller-owned planar arrays, keeping their capacity between reads.
+    func readAll(into blocks: inout [[Float]]) {
+        let count = available
+        guard count > 0 else {
+            for channel in 0..<channels { blocks[channel].removeAll(keepingCapacity: true) }
+            return
+        }
+        for channel in 0..<channels {
+            let extra = count - blocks[channel].count
+            if extra > 0 {
+                blocks[channel].append(contentsOf: repeatElement(0, count: extra))
+            } else if extra < 0 {
+                blocks[channel].removeLast(-extra)
+            }
+            blocks[channel].withUnsafeMutableBufferPointer {
+                peek(channel: channel, into: $0.baseAddress!, frames: count)
+            }
+        }
+        consume(count)
+    }
+
     /// Discards everything up to absolute position `position` (from `writePosition`).
     func discard(upTo position: Int) {
         let current = read.load(ordering: .relaxed)
