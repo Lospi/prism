@@ -33,6 +33,15 @@ Every stem also has its own level, mute and solo.
 - The mixer applies the preset and each stem's level, mute and solo, and plays the result.
 - On first run Prism downloads the public BS-Roformer SW checkpoint (699 MB), checks its SHA-256 and converts it to MLX weights in `~/Library/Application Support/Prism/Models`.
 
+## Native macOS Separation Models
+
+On compatible macOS builds, open the **…** menu and choose a native option under **Separation Model**. Native options run with much lower latency than BS-RoFormer SW and show two faders, **Vocals** and **Backing Track** (BS-RoFormer SW remains the default for the six-stem mixer and latency presets):
+
+- **Apple Audio Mix (Experimental):** uses macOS's single-stage `D_FOA` dialogue model (~213 ms latency). Depends on undocumented macOS audio units and tunings; Prism verifies initialization before offering it.
+- **Apple Sound Isolation:** uses Apple's public `AUSoundIsolation` Audio Unit in High Quality Voice mode (~133 ms latency, lowest CPU).
+
+To exercise a native playback pipeline with a local file, use `Prism --live-test <audio> --model appleAudioMix --offset 0` or `--model appleSoundIsolation`.
+
 ## Build it yourself
 
 You need a Mac with Apple silicon, macOS 26, Xcode 26 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`) and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
@@ -45,6 +54,8 @@ open Prism.xcodeproj
 ```
 
 Choose your own team under Signing & Capabilities (or set `DEVELOPMENT_TEAM` in `project.yml`), then run. The first time Prism listens to an app, macOS asks for permission to capture its audio.
+
+Use a **Release** build for performance measurements so Xcode optimizes the Swift packages as well as the app.
 
 `Packages/StemSeparation` is a standalone Swift package. Its tests that need the model read file paths from environment variables; see the top of `StemSeparationTests.swift`.
 

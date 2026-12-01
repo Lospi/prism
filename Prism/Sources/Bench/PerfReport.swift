@@ -16,16 +16,20 @@ enum PerfReport {
             if let machine = log.session["machine"], let mode = log.session["mode"], let plan = log.session["plan"] {
                 print("\(machine), \(mode) (\(plan)), output \(log.session["device"] ?? "?") at \(log.session["rate"] ?? "?") Hz")
             }
-            if let first = log.samples.first?.time, let last = log.samples.last?.time {
-                print(String(format: "%.1f minutes, %d chunks", last.timeIntervalSince(first) / 60, log.chunks.count))
-            }
-            guard let analysis = PerfAnalysis(chunks: log.chunks, samples: log.samples, events: log.events) else {
+            let native = (log.session["mode"] as? String).flatMap(SeparationModel.init(rawValue:))?.isNative == true
+            guard let analysis = PerfAnalysis(chunks: log.chunks, samples: log.samples, events: log.events,
+                                              legacyNative: native) else {
                 print("No chunks recorded yet.")
                 return 0
             }
+            if let first = log.samples.first?.time, let last = log.samples.last?.time {
+                print(String(format: "%.1f minutes, %d chunks", last.timeIntervalSince(first) / 60, analysis.chunkCount))
+            }
             let ms = { (x: Double) in String(format: "%5.0f ms", x * 1000) }
             print("")
-            print("Chunk time   typical \(ms(analysis.p50))   slow (p95) \(ms(analysis.p95))   worst \(ms(analysis.worst))   best \(ms(analysis.best))   budget \(ms(analysis.step))")
+            let timingLabel = analysis.usesWindowAverages ? "Log record time" : "Chunk time"
+            print("\(timingLabel)   typical \(ms(analysis.p50))   slow (p95) \(ms(analysis.p95))   fast (p5) \(ms(analysis.best))")
+            print("Peak chunk   worst \(ms(analysis.worst))   budget \(ms(analysis.step))")
             let total = analysis.stages.map(\.seconds).reduce(0, +)
             for stage in analysis.stages {
                 print("  " + stage.name.padding(toLength: 20, withPad: " ", startingAt: 0) + ms(stage.seconds) + String(format: "  %4.1f%%", stage.seconds / total * 100))

@@ -6,7 +6,7 @@ import StemSeparation
 import Synchronization
 import os
 
-/// The live pipeline: tap → input ring → worker (resample, BS-Roformer, resample) → output ring →
+/// The live pipeline: tap → input ring → worker (resample, separate, resample) → output ring →
 /// real-time mixer → speakers.
 ///
 /// Every stem reaches the output ring separately, so gains, mutes and presets act at the speaker
@@ -16,8 +16,57 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     let stemNames: [String]
     var slotCount: Int { stemNames.count + 1 }
 
+    enum Backend: Sendable {
+        case roformer(ChunkSeparator, StreamingPlan)
+        case native(any NativeSeparator)
+
+        var model: SeparationModel {
+            switch self {
+            case .roformer: .roformer
+            case .native(let separator): separator.model
+            }
+        }
+
+        var stemNames: [String] {
+            switch self {
+            case .roformer(let separator, _): separator.config.instruments
+            case .native(let separator): separator.stemNames
+            }
+        }
+
+        var isNative: Bool { if case .native = self { true } else { false } }
+
+        var plan: StreamingPlan {
+            switch self {
+            case .roformer(_, let plan): return plan
+            case .native(let separator):
+                let step = Double(separator.blockSize) / separator.sampleRate
+                let lookahead = Double(separator.latencyFrames) / separator.sampleRate
+                return .seconds(context: step + lookahead, step: step, lookahead: lookahead, crossfade: 0)
+            }
+        }
+
+        /// Exact step duration in seconds (without quantizing native 48 kHz blocks through 44.1 kHz).
+        var stepSeconds: Double {
+            switch self {
+            case .roformer(_, let plan): Double(plan.step) / StreamingSeparator.sampleRate
+            case .native(let separator): Double(separator.blockSize) / separator.sampleRate
+            }
+        }
+
+        var cumulativeGPUSeconds: Double {
+            switch self {
+            case .roformer(let separator, _): separator.cumulativeGPUSeconds
+            case .native: 0
+            }
+        }
+    }
+
     private let tap: ProcessTap
-    private let separator: ChunkSeparator
+    private let backend: Backend
+    private let silenceBatch: Int
+    var isNative: Bool { backend.isNative }
+    var separationModel: SeparationModel { backend.model }
     private let inputRing: RingBuffer
     private let outputRing: RingBuffer
     private let rate: Double
@@ -34,9 +83,10 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     private let discardTarget = Atomic<Int>(-1)
     private let planRequest = Mutex<StreamingPlan?>(nil)
     private let running = Atomic<Bool>(true)
-    private let gpuFailed = Atomic<Bool>(false)
+    private let failure = Mutex<String?>(nil)
     /// Wakes the worker early for a flush, a mode change or stop.
     private let wake = DispatchSemaphore(value: 0)
+    private let workerCompletion = DispatchGroup()
 
     // Statistics.
     private let fedFrames = Atomic<Int>(0)
@@ -50,6 +100,8 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     private let planLatency: Atomic<Int>
     /// The plan's step in device frames: the most compute headroom worth buffering.
     private let planStep: Atomic<Int>
+    /// Smoothed chunk wall time in device frames, so priming protects chunk #2 when the GPU runs slower than `plan.step`.
+    private let expectedChunkFrames = Atomic<Int>(0)
 
     // Performance records, drained by the UI's recorder.
     private let chunkRecords = Mutex<[ChunkRecord]>([])
@@ -64,7 +116,11 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     private let signposter = OSSignposter(subsystem: "com.mattfalconer.Prism", category: .pointsOfInterest)
 
     // Real-time thread state (touched only by the IO callback).
-    private enum OutputState { case buffering, priming(Int), playing }
+    private enum OutputState {
+        case buffering
+        case priming(delay: Int, grace: Int)
+        case playing
+    }
     private var outputState = OutputState.buffering
     private var master: Float = 0
     private var silentRun = 0
@@ -82,12 +138,14 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     var recording: RingBuffer?
     var silenceOutput = false
 
-    init(tap: ProcessTap, separator: ChunkSeparator, plan: StreamingPlan) {
+    init(tap: ProcessTap, backend: Backend) {
         self.tap = tap
-        self.separator = separator
-        stemNames = separator.config.instruments
+        self.backend = backend
+        stemNames = backend.stemNames
         rate = tap.sampleRate
-        let slots = separator.config.instruments.count + 1
+        silenceBatch = Int(rate * (backend.isNative ? 0.02 : 0.15))
+        let slots = backend.stemNames.count + 1
+        let plan = backend.plan
         inputRing = RingBuffer(channels: 2, capacity: Int(rate * 20))
         // Even Studio with catch-up keeps under ~12 s queued.
         outputRing = RingBuffer(channels: slots * 2, capacity: Int(rate * 20))
@@ -103,7 +161,9 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         scratch = .allocate(capacity: Self.maxFrames * 2)
         currentPlan = Mutex(plan)
         planLatency = Atomic(plan.latency)
-        planStep = Atomic(Int(Double(plan.step) * tap.sampleRate / StreamingSeparator.sampleRate))
+        // The native stages emit small blocks, so keep some extra playback headroom.
+        let bufferStep = backend.isNative ? 0.128 : Double(plan.step) / StreamingSeparator.sampleRate
+        planStep = Atomic(Int(bufferStep * rate))
     }
 
     deinit {
@@ -118,6 +178,11 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     var sampleRate: Double { rate }
     var outputDeviceName: String { tap.outputDeviceName }
     var outputDeviceID: AudioObjectID { tap.outputDeviceID }
+    var stepSeconds: Double {
+        if isNative { return backend.stepSeconds }
+        return Double(currentPlan.withLock { $0.step }) / StreamingSeparator.sampleRate
+    }
+    var cumulativeGPUSeconds: Double { backend.cumulativeGPUSeconds }
 
     // MARK: Lifecycle
 
@@ -126,7 +191,20 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         // The worker holds the engine until it has finished its last chunk, so stopping never waits on
         // the GPU and the engine can be let go straight away. (The separator lets one chunk run at a time.)
         let retained = Unmanaged.passRetained(self)
-        let thread = Thread { retained.takeRetainedValue().work(plan: plan) }
+        workerCompletion.enter()
+        let thread = Thread {
+            let engine = retained.takeRetainedValue()
+            defer { engine.workerCompletion.leave() }
+            switch engine.backend {
+            case .roformer(let separator, _): engine.work(separator: separator, plan: plan)
+            case .native(let separator):
+                do {
+                    try engine.work(native: separator)
+                } catch {
+                    engine.failure.withLock { $0 = error.localizedDescription }
+                }
+            }
+        }
         thread.name = "Prism separation"
         thread.qualityOfService = .userInteractive
         thread.start()
@@ -152,8 +230,10 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         wake.signal()
     }
 
-    /// True once several chunks in a row have failed on the GPU.
-    var hasFailed: Bool { gpuFailed.load(ordering: .relaxed) }
+    /// The CLI must wait before exiting so MLX can finish using its Metal context.
+    func waitForWorker() { workerCompletion.wait() }
+
+    var failureMessage: String? { failure.withLock { $0 } }
 
     // MARK: Control (any thread)
 
@@ -179,6 +259,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         var prepare: Double
         var graph: Double
         var gpu: Double
+        var native: Double = 0
         var readback: Double
         var assemble: Double
         var resampleOut: Double
@@ -227,14 +308,14 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         let ms = chunkMilliseconds.load(ordering: .relaxed)
         let latency = Double(fedFrames.load(ordering: .relaxed) - playedFrames.load(ordering: .relaxed)) / rate
         return Stats(latency: max(latency, 0), chunkMilliseconds: ms,
-                     load: Double(ms) / 1000 / (Double(plan.step) / StreamingSeparator.sampleRate),
+                     load: Double(ms) / 1000 / max(stepSeconds, 1e-6),
                      underruns: underrunCount.load(ordering: .relaxed), receivingAudio: inputActive.load(ordering: .relaxed),
                      playing: playing.load(ordering: .relaxed), plan: plan)
     }
 
     // MARK: Worker
 
-    private func work(plan initial: StreamingPlan) {
+    private func work(separator: ChunkSeparator, plan initial: StreamingPlan) {
         var streaming = StreamingSeparator(separator: separator, plan: initial)
         let toModel = rate == StreamingSeparator.sampleRate ? nil
             : StreamResampler(from: rate, to: StreamingSeparator.sampleRate, channels: 2)
@@ -247,6 +328,18 @@ nonisolated final class LiveEngine: @unchecked Sendable {
 
         var failedInARow = 0
         var restarted = true
+        var smoothedChunkSeconds = separator.lastTiming.total
+        var hasLiveTiming = false
+        func updateAdaptiveFloor() {
+            let plan = streaming.plan
+            let planSeconds = Double(plan.step) / StreamingSeparator.sampleRate
+            streaming.minimumStep = hasLiveTiming && smoothedChunkSeconds > planSeconds * 1.05
+                ? Int((smoothedChunkSeconds * 1.05 * StreamingSeparator.sampleRate).rounded()) : 0
+            // Silence must drain enough input to complete a chunk at the current step.
+            planLatency.store(streaming.requiredPending, ordering: .relaxed)
+            expectedChunkFrames.store(Int((smoothedChunkSeconds * rate).rounded()), ordering: .relaxed)
+        }
+        updateAdaptiveFloor()
         func restart() {
             restarted = true
             streaming.reset()
@@ -259,8 +352,8 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         while running.load(ordering: .acquiring) {
             if let plan = planRequest.withLock({ request -> StreamingPlan? in defer { request = nil }; return request }) {
                 streaming = StreamingSeparator(separator: separator, plan: plan)
+                updateAdaptiveFloor()
                 currentPlan.withLock { $0 = plan }
-                planLatency.store(plan.latency, ordering: .relaxed)
                 planStep.store(Int(Double(plan.step) * rate / StreamingSeparator.sampleRate), ordering: .relaxed)
                 restart()
             }
@@ -285,7 +378,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 // Sleep until the next step's input should have arrived (it comes in real time), at most
                 // 50 ms so resampling stays incremental; a flush, a mode change or stop wakes it early.
                 // Polling every 4 ms instead woke the Mac about 250 times a second, even when paused.
-                let missing = Double(streaming.plan.latency - streaming.pending) / StreamingSeparator.sampleRate
+                let missing = Double(streaming.requiredPending - streaming.pending) / StreamingSeparator.sampleRate
                     - Double(inputRing.available) / rate
                 _ = wake.wait(timeout: .now() + min(max(missing, 0.002), 0.05))
                 continue
@@ -299,13 +392,29 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             let elapsed = clock.now - started
             if separator.failures != failuresBefore {
                 failedInARow += 1
-                if failedInARow >= 3 { gpuFailed.store(true, ordering: .relaxed) }
+                if failedInARow >= 3 {
+                    failure.withLock { $0 = "Prism stopped because the GPU kept reporting errors. Turn Prism on to try again." }
+                }
             } else {
                 failedInARow = 0
             }
             let timing = separator.lastTiming
+            let chunkSeconds = elapsed.seconds
             chunkMilliseconds.store(Int(elapsed.components.attoseconds / 1_000_000_000_000_000 + elapsed.components.seconds * 1000),
                                     ordering: .relaxed)
+            // Fast-rise, slow-decay EMA so priming and the step floor adapt immediately to slow GPUs
+            // BEFORE chunk #0 enters the output ring and starts priming.
+            if separator.failures == failuresBefore {
+                if hasLiveTiming {
+                    let alpha = chunkSeconds > smoothedChunkSeconds ? 0.45 : 0.15
+                    smoothedChunkSeconds += (chunkSeconds - smoothedChunkSeconds) * alpha
+                } else {
+                    // The warm-up includes shader compilation. Replace it with the first live timing.
+                    smoothedChunkSeconds = chunkSeconds
+                    hasLiveTiming = true
+                }
+                updateAdaptiveFloor()
+            }
             idleSince = clock.now
             // A flush that arrived mid-chunk makes this block stale.
             guard flushRequests.load(ordering: .acquiring) == flushes else { signposter.endInterval("chunk", signpost); continue }
@@ -327,10 +436,105 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 afterRestart: restarted)
             restarted = false
             resampleIn = 0
-            chunkRecords.withLock { records in
-                records.append(record)
-                if records.count > 600 { records.removeFirst(records.count - 600) }
+            recordChunk(record)
+        }
+    }
+
+    private func work(native separator: any NativeSeparator) throws {
+        let modelRate = separator.sampleRate
+        let blockSize = separator.blockSize
+        let toModel = rate == modelRate ? nil : StreamResampler(from: rate, to: modelRate, channels: 2)
+        let fromModel = rate == modelRate ? nil : StreamResampler(from: modelRate, to: rate, channels: slotCount * 2)
+        if rate != modelRate && (toModel == nil || fromModel == nil) {
+            throw NativeSeparatorFailure(operation: "\(separator.model.title) could not convert the output device’s sample rate.")
+        }
+
+        var input: [[Float]] = [[], []]
+        var pendingLeft: [Float] = []
+        var pendingRight: [Float] = []
+        pendingLeft.reserveCapacity(blockSize * 8)
+        pendingRight.reserveCapacity(blockSize * 8)
+        var readHead = 0
+        var flushes = flushRequests.load(ordering: .acquiring)
+        var restarted = true
+        let clock = ContinuousClock()
+
+        while running.load(ordering: .acquiring) {
+            let requested = flushRequests.load(ordering: .acquiring)
+            if requested != flushes {
+                flushes = requested
+                discardTarget.store(outputRing.writePosition, ordering: .releasing)
+                inputRing.consume(inputRing.available)
+                try separator.reset()
+                toModel?.reset()
+                fromModel?.reset()
+                pendingLeft.removeAll(keepingCapacity: true)
+                pendingRight.removeAll(keepingCapacity: true)
+                readHead = 0
+                restarted = true
             }
+
+            inputRing.readAll(into: &input)
+            let inputStarted = clock.now
+            if !input[0].isEmpty {
+                let converted = toModel?.process(input) ?? input
+                if !converted.isEmpty {
+                    pendingLeft.append(contentsOf: converted[0])
+                    pendingRight.append(contentsOf: converted[1])
+                }
+            }
+            var resampleIn = (clock.now - inputStarted).seconds
+
+            while readHead + blockSize <= pendingLeft.count,
+                  running.load(ordering: .acquiring),
+                  flushes == flushRequests.load(ordering: .acquiring) {
+                let range = readHead..<(readHead + blockSize)
+                let started = clock.now
+                let block = try separator.process(left: pendingLeft[range], right: pendingRight[range])
+                let modelTime = (clock.now - started).seconds
+                readHead += blockSize
+                chunkMilliseconds.store(Int(modelTime * 1000), ordering: .relaxed)
+
+                guard running.load(ordering: .acquiring),
+                      flushes == flushRequests.load(ordering: .acquiring) else { break }
+                guard let first = block.first, !first.isEmpty else { continue }
+                let outStarted = clock.now
+                let resampled = fromModel?.process(block) ?? block
+                let resampleOut = (clock.now - outStarted).seconds
+                let headroom = Double(outputRing.available) / rate
+                outputRing.write(resampled)
+                recordChunk(ChunkRecord(
+                    time: Date(), emitted: Double(first.count) / modelRate,
+                    backlog: Double(pendingLeft.count - readHead) / modelRate, headroom: headroom,
+                    resampleIn: resampleIn, prepare: 0, graph: 0, gpu: 0, native: modelTime, readback: 0,
+                    assemble: 0, resampleOut: resampleOut, total: resampleIn + modelTime + resampleOut,
+                    activeMemory: 0, cacheMemory: 0, peakMemory: 0, afterRestart: restarted))
+                resampleIn = 0
+                // A tiny partial tail when priming finishes (e.g. 2 samples) leaves the next full block
+                // landing in a nearly empty ring; keep `afterRestart` until a real block lands.
+                if first.count >= blockSize / 2 { restarted = false }
+            }
+            if readHead > 0 {
+                if readHead == pendingLeft.count {
+                    pendingLeft.removeAll(keepingCapacity: true)
+                    pendingRight.removeAll(keepingCapacity: true)
+                    readHead = 0
+                } else if readHead >= blockSize * 4 {
+                    pendingLeft.removeFirst(readHead)
+                    pendingRight.removeFirst(readHead)
+                    readHead = 0
+                }
+            }
+            let queued = pendingLeft.count - readHead
+            let missing = Double(blockSize - queued) / modelRate - Double(inputRing.available) / rate
+            _ = wake.wait(timeout: .now() + min(max(missing, 0.002), 0.02))
+        }
+    }
+
+    private func recordChunk(_ record: ChunkRecord) {
+        chunkRecords.withLock { records in
+            records.append(record)
+            if records.count > 600 { records.removeFirst(records.count - 600) }
         }
     }
 
@@ -413,20 +617,26 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         }
         silentRun += frames
         pendingSilence += frames
-        if pendingSilence >= Int(rate * 0.15) || silentRun >= drain {
+        if pendingSilence >= silenceBatch || silentRun >= drain {
             inputRing.write(interleaved: nil, stride: 1, frames: pendingSilence)
             fedFrames.add(pendingSilence, ordering: .relaxed)
             pendingSilence = 0
         }
     }
 
-    /// How long to buffer before playing, beyond the first chunk's own compute time. A chunk that
-    /// runs longer than the first did by more than this is an audible gap, and on a busy Mac chunk
-    /// times vary several-fold, so the headroom is half a step to start with and grows by a quarter
-    /// step with each underrun. Past a whole step it can't help: the model is simply too slow.
-    private var primingMargin: Int {
+    /// Wait until the next chunk should arrive before the current buffer empties. Keep the
+    /// original half-step cushion and grow it after underruns to absorb GPU timing variation.
+    private func primingMargin(bufferedFrames: Int, expectedChunkFrames: Int) -> Int {
         let step = planStep.load(ordering: .relaxed)
-        return min(max(Int(rate * 0.25), step / 2) + marginBump, step)
+        let cushion = Int(rate * 0.25)
+        let base = max(cushion, step / 2)
+        // Native backends have no chunk-time estimate and use the fixed buffer step.
+        guard expectedChunkFrames > 0 else { return min(base + marginBump, step) }
+        // If one chunk takes longer than `step`, hold playback long enough for chunk #2 to land
+        // before chunk #1 runs dry (plus a 250 ms cushion).
+        let overrun = max(0, expectedChunkFrames - bufferedFrames + cushion)
+        let ceiling = max(step, overrun + step / 2)
+        return min(max(base, overrun) + marginBump, ceiling)
     }
 
     private func mix(frames: Int) {
@@ -444,11 +654,24 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         let available = outputRing.available
         switch outputState {
         case .buffering:
-            if available > 0 { outputState = .priming(primingMargin) }
+            if available > 0 {
+                let expected = expectedChunkFrames.load(ordering: .relaxed)
+                let delay = primingMargin(bufferedFrames: available, expectedChunkFrames: expected)
+                outputState = .priming(delay: delay, grace: expected / 2)
+            }
             playing.store(false, ordering: .relaxed)
             return
-        case .priming(let remaining):
-            outputState = remaining > frames ? .priming(remaining - frames) : .playing
+        case .priming(let delay, let grace):
+            if delay > frames {
+                outputState = .priming(delay: delay - frames, grace: grace)
+            } else if grace > frames, inputActive.load(ordering: .relaxed),
+                      available < expectedChunkFrames.load(ordering: .relaxed) {
+                // A short first chunk can run out if the next one is slower than the estimate.
+                // Give that chunk time to land while the source is still producing audio.
+                outputState = .priming(delay: 0, grace: grace - frames)
+            } else {
+                outputState = .playing
+            }
             return
         case .playing:
             break

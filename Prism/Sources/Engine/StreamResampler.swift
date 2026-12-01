@@ -7,6 +7,8 @@ nonisolated final class StreamResampler {
     private let input: AVAudioFormat
     private let output: AVAudioFormat
     private let ratio: Double
+    private var inputBuffer: AVAudioPCMBuffer?
+    private var outputBuffer: AVAudioPCMBuffer?
     let channels: Int
 
     init?(from source: Double, to target: Double, channels: Int) {
@@ -29,13 +31,22 @@ nonisolated final class StreamResampler {
 
     func process(_ blocks: [[Float]]) -> [[Float]] {
         let frames = blocks.first?.count ?? 0
-        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: AVAudioFrameCount(frames)) else { return [] }
-        buffer.frameLength = AVAudioFrameCount(frames)
+        guard frames > 0 else { return [] }
+        let neededIn = AVAudioFrameCount(frames)
+        if inputBuffer == nil || inputBuffer!.frameCapacity < neededIn {
+            inputBuffer = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: neededIn)
+        }
+        guard let buffer = inputBuffer else { return [] }
+        buffer.frameLength = neededIn
         for c in 0..<channels {
             blocks[c].withUnsafeBufferPointer { buffer.floatChannelData![c].update(from: $0.baseAddress!, count: frames) }
         }
-        let capacity = AVAudioFrameCount(Double(frames) * ratio + 256)
-        guard let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return [] }
+        let neededOut = AVAudioFrameCount(Double(frames) * ratio + 256)
+        if outputBuffer == nil || outputBuffer!.frameCapacity < neededOut {
+            outputBuffer = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: neededOut)
+        }
+        guard let converted = outputBuffer else { return [] }
+        converted.frameLength = 0
         nonisolated(unsafe) var supplied = false
         var error: NSError?
         converter.convert(to: converted, error: &error) { _, status in

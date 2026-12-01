@@ -121,9 +121,13 @@ private struct ChunkChart: View {
 
     private var slices: [Slice] {
         chunks.enumerated().flatMap { index, chunk in
-            [("GPU", chunk.gpu), ("Graph build", chunk.graph),
-             ("Other", chunk.resampleIn + chunk.resampleOut + chunk.prepare + chunk.readback + chunk.assemble)]
-                .map { Slice(id: "\(chunk.id)-\($0.0)", chunk: index, stage: $0.0, seconds: $0.1) }
+            let other = chunk.resampleIn + chunk.resampleOut + chunk.prepare + chunk.readback + chunk.assemble
+            let items: [(String, Double)] = if let native = chunk.native, native > 0 {
+                [("Model", native), ("Other", other)]
+            } else {
+                [("GPU", chunk.gpu), ("Graph build", chunk.graph), ("Other", other)]
+            }
+            return items.map { Slice(id: "\(chunk.id)-\($0.0)", chunk: index, stage: $0.0, seconds: $0.1) }
         }
     }
 
@@ -143,7 +147,7 @@ private struct ChunkChart: View {
                     }
             }
         }
-        .chartForegroundStyleScale(["GPU": Palette.accent, "Graph build": Palette.accent.opacity(0.45),
+        .chartForegroundStyleScale(["GPU": Palette.accent, "Model": Palette.accent, "Graph build": Palette.accent.opacity(0.45),
                                     "Other": Color.secondary.opacity(0.5)])
         .chartXAxis(.hidden)
         .chartYAxis { AxisMarks { value in

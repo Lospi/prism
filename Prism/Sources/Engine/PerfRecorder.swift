@@ -10,7 +10,21 @@ import StemSeparation
 /// for the Performance window.
 @Observable
 final class PerfRecorder {
-    struct SystemSample: Codable {
+    private nonisolated struct Session: Encodable, Sendable {
+        let type = "session"
+        let time: Date
+        let machine: String
+        let os: String
+        let mode: String
+        let plan: String
+        let step: Double
+        let device: String
+        let rate: Double
+        let source: String
+    }
+
+    nonisolated struct SystemSample: Codable, Sendable {
+        var type: String? = "system"
         var time: Date
         /// Whole-GPU utilisation from the driver, 0…1.
         var gpuDevice: Double?
@@ -35,7 +49,8 @@ final class PerfRecorder {
         var playing: Bool
     }
 
-    struct Chunk: Codable, Identifiable {
+    nonisolated struct Chunk: Codable, Identifiable, Sendable {
+        var type: String? = "chunk"
         var id: Int
         var time: Date
         var emitted: Double
@@ -46,17 +61,25 @@ final class PerfRecorder {
         var prepare: Double
         var graph: Double
         var gpu: Double
+        var native: Double?
         var readback: Double
         var assemble: Double
         var resampleOut: Double
         var total: Double
+        /// Slowest individual block inside an aggregated high-rate native window.
+        var peakTotal: Double?
+        /// Individual wall times in compact integer microseconds for session-wide percentiles.
+        var blockTimesMicros: [Int]?
+        /// Number of blocks represented by this record (nil or 1 for single chunks).
+        var sampleCount: Int?
         var activeMemory: Int
         var cacheMemory: Int
         var peakMemory: Int?
         var afterRestart: Bool?
     }
 
-    struct Event: Codable, Identifiable {
+    nonisolated struct Event: Codable, Identifiable, Sendable {
+        var type: String? = "event"
         var id: Int
         var time: Date
         var name: String
@@ -71,18 +94,82 @@ final class PerfRecorder {
     @ObservationIgnored private var nextID = 0
     @ObservationIgnored private var lastSampleTime = Date()
     @ObservationIgnored private var lastCPU = PerfRecorder.cpuSeconds()
+    @ObservationIgnored private var lastCumulativeGPU = 0.0
     @ObservationIgnored private var lastUnderruns = 0
     @ObservationIgnored private var lastOverloads = 0
     @ObservationIgnored private var lastGPUTimes: [String: UInt64] = [:]
     @ObservationIgnored private var lastGPUTimesAt = Date.distantPast
-    @ObservationIgnored private var handle: FileHandle?
-    @ObservationIgnored private let encoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .millisecondsSince1970
-        return encoder
-    }()
+    @ObservationIgnored private let writer = LogWriter()
+    /// Serialises JSON-lines file I/O off the MainActor and defers creating the file until a session
+    /// actually produces data, so transient route-change rebuilds don't leave empty logs behind.
+    private nonisolated final class LogWriter: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "com.mattfalconer.Prism.perflog", qos: .utility)
+        private let encoder: JSONEncoder = {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .millisecondsSince1970
+            encoder.outputFormatting = [.sortedKeys]
+            return encoder
+        }()
 
-    static var folder: URL {
+        private var url: URL?
+        private var handle: FileHandle?
+        private var pendingHeader: [Data] = []
+        private var bytesWritten = 0
+        private static let maxBytes = 50_000_000
+
+        func start(url: URL, session: Session) {
+            queue.async { [self] in
+                try? handle?.close()
+                handle = nil
+                self.url = url
+                pendingHeader = line(for: session).map { [$0] } ?? []
+                bytesWritten = 0
+            }
+        }
+
+        func write<T: Encodable & Sendable>(_ value: T, activate: Bool) {
+            queue.async { [self] in
+                guard let url, let data = line(for: value) else { return }
+                if handle == nil {
+                    if !activate {
+                        pendingHeader.append(data)
+                        return
+                    }
+                    try? FileManager.default.createDirectory(at: PerfRecorder.folder, withIntermediateDirectories: true)
+                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                    handle = try? FileHandle(forWritingTo: url)
+                    PerfRecorder.pruneOldLogs()
+                    for line in pendingHeader { appendLocked(line) }
+                    pendingHeader.removeAll(keepingCapacity: false)
+                }
+                appendLocked(data)
+            }
+        }
+
+        func end() {
+            queue.async { [self] in
+                try? handle?.close()
+                handle = nil
+                url = nil
+                pendingHeader.removeAll(keepingCapacity: false)
+                bytesWritten = 0
+            }
+        }
+
+        private func line(for value: some Encodable) -> Data? {
+            guard var data = try? encoder.encode(value) else { return nil }
+            data.append(0x0A)
+            return data
+        }
+
+        private func appendLocked(_ data: Data) {
+            guard let handle, bytesWritten < Self.maxBytes else { return }
+            try? handle.write(contentsOf: data)
+            bytesWritten += data.count
+        }
+    }
+
+    nonisolated static var folder: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Prism", isDirectory: true)
     }
 
@@ -91,31 +178,33 @@ final class PerfRecorder {
         end()
         lastUnderruns = 0
         lastOverloads = 0
+        lastSampleTime = Date()
+        lastCPU = Self.cpuSeconds()
+        lastCumulativeGPU = engine.cumulativeGPUSeconds
         chunks = []
         samples = []
         events = []
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let stamp = formatter.string(from: Date())
-        let url = Self.folder.appendingPathComponent("perf-\(stamp).jsonl")
-        try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: url.path, contents: nil)
-        handle = try? FileHandle(forWritingTo: url)
+        let url = Self.folder.appendingPathComponent("perf-\(stamp)-\(UUID().uuidString).jsonl")
         fileURL = url
-        pruneOldLogs()
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
         var model = [CChar](repeating: 0, count: max(size, 1))
         sysctlbyname("hw.model", &model, &size, nil, 0)
-        write(["type": "session", "time": Date().timeIntervalSince1970 * 1000, "machine": String(cString: model),
-               "os": ProcessInfo.processInfo.operatingSystemVersionString, "mode": mode.rawValue,
-               "plan": mode.plan.description, "step": Double(mode.plan.step) / StreamingSeparator.sampleRate,
-               "device": engine.outputDeviceName, "rate": engine.sampleRate, "source": source])
+        let machine = String(decoding: model.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let plan = engine.stats.plan
+        let session = Session(
+            time: Date(), machine: machine, os: ProcessInfo.processInfo.operatingSystemVersionString,
+            mode: engine.isNative ? engine.separationModel.rawValue : mode.rawValue,
+            plan: plan.description, step: engine.stepSeconds, device: engine.outputDeviceName,
+            rate: engine.sampleRate, source: source)
+        writer.start(url: url, session: session)
     }
 
     func end() {
-        try? handle?.close()
-        handle = nil
+        writer.end()
     }
 
     func event(_ name: String, _ detail: String = "") {
@@ -123,7 +212,7 @@ final class PerfRecorder {
         nextID += 1
         events.append(event)
         if events.count > 200 { events.removeFirst(events.count - 200) }
-        write(event, type: "event")
+        writer.write(event, activate: name != "start")
     }
 
     /// Collects the engine's chunk records and one system sample.
@@ -131,20 +220,41 @@ final class PerfRecorder {
         let now = Date()
         let interval = max(now.timeIntervalSince(lastSampleTime), 0.05)
         lastSampleTime = now
-        let step = Double(stats.plan.step) / StreamingSeparator.sampleRate
+        let step = engine.stepSeconds
 
-        var gpuSeconds = 0.0
-        for record in engine.drainChunkRecords() {
-            let chunk = Chunk(id: nextID, time: record.time, emitted: record.emitted, step: step, backlog: record.backlog,
-                              headroom: record.headroom, resampleIn: record.resampleIn, prepare: record.prepare,
-                              graph: record.graph, gpu: record.gpu, readback: record.readback, assemble: record.assemble,
-                              resampleOut: record.resampleOut, total: record.total,
-                              activeMemory: record.activeMemory, cacheMemory: record.cacheMemory, peakMemory: record.peakMemory,
-                              afterRestart: record.afterRestart)
+        let drained = engine.drainChunkRecords()
+        if step < 0.1, drained.count > 1 {
+            // High-rate native models emit ~47 blocks/s. Keep one record per tick for the charts
+            // and log, with individual wall times for percentiles across windows.
+            let count = Double(drained.count)
+            let mean = { (kp: KeyPath<LiveEngine.ChunkRecord, Double>) in drained.reduce(0.0) { $0 + $1[keyPath: kp] } / count }
+            let blockTimesMicros = drained.map { max(1, Int(($0.total * 1_000_000).rounded())) }
+            let last = drained.last!
+            let chunk = Chunk(
+                id: nextID, time: last.time, emitted: mean(\.emitted), step: step,
+                backlog: drained.map(\.backlog).max() ?? 0, headroom: drained.map(\.headroom).min() ?? 0,
+                resampleIn: mean(\.resampleIn), prepare: mean(\.prepare), graph: mean(\.graph),
+                gpu: mean(\.gpu), native: mean(\.native), readback: mean(\.readback),
+                assemble: mean(\.assemble), resampleOut: mean(\.resampleOut), total: mean(\.total),
+                peakTotal: drained.map(\.total).max(), blockTimesMicros: blockTimesMicros, sampleCount: drained.count,
+                activeMemory: last.activeMemory, cacheMemory: last.cacheMemory, peakMemory: drained.map(\.peakMemory).max(),
+                afterRestart: drained.contains(where: \.afterRestart))
             nextID += 1
-            gpuSeconds += record.gpu
             chunks.append(chunk)
-            write(chunk, type: "chunk")
+            writer.write(chunk, activate: true)
+        } else {
+            for record in drained {
+                let chunk = Chunk(
+                    id: nextID, time: record.time, emitted: record.emitted, step: step, backlog: record.backlog,
+                    headroom: record.headroom, resampleIn: record.resampleIn, prepare: record.prepare,
+                    graph: record.graph, gpu: record.gpu, native: record.native > 0 ? record.native : nil,
+                    readback: record.readback, assemble: record.assemble, resampleOut: record.resampleOut,
+                    total: record.total, activeMemory: record.activeMemory, cacheMemory: record.cacheMemory,
+                    peakMemory: record.peakMemory, afterRestart: record.afterRestart)
+                nextID += 1
+                chunks.append(chunk)
+                writer.write(chunk, activate: true)
+            }
         }
         if chunks.count > 400 { chunks.removeFirst(chunks.count - 400) }
 
@@ -154,6 +264,10 @@ final class PerfRecorder {
         lastUnderruns = stats.underruns
 
         let cpu = Self.cpuSeconds()
+        let cumulativeGPU = engine.cumulativeGPUSeconds
+        let gpuPrism = min(max((cumulativeGPU - lastCumulativeGPU) / interval, 0), 1)
+        lastCumulativeGPU = cumulativeGPU
+
         let callback = engine.drainCallbackReport()
         if callback.overloads > lastOverloads {
             event("overload", String(format: "audio glitch: slowest callback %.1f ms (%.1f ms CPU) of %.1f ms",
@@ -177,45 +291,24 @@ final class PerfRecorder {
             lastGPUTimesAt = now
         }
         let sample = SystemSample(
-            time: now, gpuDevice: Self.gpuUtilization(), gpuPrism: min(gpuSeconds / interval, 1),
+            time: now, gpuDevice: Self.gpuUtilization(), gpuPrism: gpuPrism,
             thermal: Self.thermalName, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, load: Self.loadAverage,
             cpu: (cpu - lastCPU) / interval, callbackPeak: callback.peak, callbackPeakCPU: callback.peakCPU,
             callbackBudget: Double(callback.frames) / engine.sampleRate, lateCallbacks: callback.late,
             overloads: callback.overloads, gpuApps: gpuApps, latency: stats.latency,
-            underruns: stats.underruns, mode: mode.rawValue, playing: stats.playing)
+            underruns: stats.underruns, mode: engine.isNative ? engine.separationModel.rawValue : mode.rawValue,
+            playing: stats.playing)
         lastCPU = cpu
         samples.append(sample)
         if samples.count > 720 { samples.removeFirst(samples.count - 720) }
         // Twice a second adds up over a day; while paused the samples say nothing new, so keep them in
         // memory for the Performance window only.
-        if stats.playing { write(sample, type: "system") }
-    }
-
-    // MARK: Writing
-
-    private func write<T: Encodable>(_ value: T, type: String) {
-        guard let handle, var data = try? encoder.encode(value),
-              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        object["type"] = type
-        guard let line = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
-        data = line + Data("\n".utf8)
-        append(data, to: handle)
-    }
-
-    private func write(_ object: [String: Any]) {
-        guard let handle, let line = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
-        append(line + Data("\n".utf8), to: handle)
-    }
-
-    /// One log stops growing at 50 MB (about a day of listening), so a Mac left on for weeks can't fill up.
-    private func append(_ data: Data, to handle: FileHandle) {
-        guard (try? handle.offset()).map({ $0 < 50_000_000 }) ?? true else { return }
-        try? handle.write(contentsOf: data)
+        if stats.playing { writer.write(sample, activate: true) }
     }
 
     /// Keeps the newest 20 logs.
-    private func pruneOldLogs() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+    private nonisolated static func pruneOldLogs() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         let modified = { (url: URL) in (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
         let logs = files.filter { $0.lastPathComponent.hasPrefix("perf-") }.sorted { modified($0) > modified($1) }
         for old in logs.dropFirst(20) { try? FileManager.default.removeItem(at: old) }

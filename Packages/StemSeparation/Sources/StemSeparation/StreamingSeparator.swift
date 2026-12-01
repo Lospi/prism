@@ -58,8 +58,17 @@ public final class ChunkSeparator: @unchecked Sendable {
     private let busy = NSLock()
     private let timing = Mutex(Timing(prepare: 0, graph: 0, gpu: 0, readback: 0))
     private let failureCount = Atomic<Int>(0)
+    /// Cumulative GPU eval time (seconds) plus the start instant of any in-flight GPU eval, so
+    /// sub-second samplers read true GPU utilisation even when chunks span several seconds.
+    private let gpuClock = Mutex<(completed: Double, activeSince: ContinuousClock.Instant?)>((0, nil))
 
     public var lastTiming: Timing { timing.withLock { $0 } }
+    /// Total GPU eval seconds spent by this separator so far, including any chunk currently on the GPU.
+    public var cumulativeGPUSeconds: Double {
+        gpuClock.withLock { state in
+            state.completed + (state.activeSince.map { (ContinuousClock().now - $0).seconds } ?? 0)
+        }
+    }
     /// Chunks MLX couldn't compute (out of memory, a GPU error). They come back silent instead of
     /// crashing the app; callers watch this count and stop if it keeps rising.
     public var failures: Int { failureCount.load(ordering: .relaxed) }
@@ -80,10 +89,10 @@ public final class ChunkSeparator: @unchecked Sendable {
         peak = max(peak, peakRight)
         var gain: Float = peak > 0.9 ? 0.9 / peak : 1
 
-        var planar = [Float](repeating: 0, count: 2 * count)
-        planar.withUnsafeMutableBufferPointer { buffer in
+        let planar = [Float](unsafeUninitializedCapacity: 2 * count) { buffer, initialized in
             vDSP_vsmul(left, 1, &gain, buffer.baseAddress!, 1, vDSP_Length(count))
             vDSP_vsmul(right, 1, &gain, buffer.baseAddress! + count, 1, vDSP_Length(count))
+            initialized = 2 * count
         }
         let padding = max(config.nFFT - count, 0)
         var mix = MLXArray(planar, [2, count])
@@ -96,8 +105,17 @@ public final class ChunkSeparator: @unchecked Sendable {
                 let output = range.map { model(mix.expandedDimensions(axis: 0), output: $0)[0] }
                     ?? model(mix.expandedDimensions(axis: 0))[0, 0..., 0..., 0 ..< count]
                 built = clock.now
-                eval(output)
-                evaluated = clock.now
+                gpuClock.withLock { $0.activeSince = built }
+                do {
+                    defer {
+                        evaluated = clock.now
+                        gpuClock.withLock { state in
+                            state.completed += (evaluated - built).seconds
+                            state.activeSince = nil
+                        }
+                    }
+                    eval(output)
+                }
                 return output.asArray(Float.self)
             }
         } catch {
@@ -173,11 +191,14 @@ public final class StreamingSeparator: @unchecked Sendable {
     /// The previous chunk's estimate of the next `crossfade` samples, per output channel.
     private var tail: [[Float]] = []
     private let fadeIn: [Float]
+    private let fadeOut: [Float]
 
     public init(separator: ChunkSeparator, plan: StreamingPlan) {
         self.separator = separator
         self.plan = plan
-        fadeIn = (0..<plan.crossfade).map { Float($0 + 1) / Float(plan.crossfade + 1) }
+        let fadeIn = (0..<plan.crossfade).map { Float($0 + 1) / Float(plan.crossfade + 1) }
+        self.fadeIn = fadeIn
+        self.fadeOut = fadeIn.map { 1 - $0 }
     }
 
     /// Stems plus the dry mix: `[stem0 L, stem0 R, …, mix L, mix R]`.
@@ -186,8 +207,18 @@ public final class StreamingSeparator: @unchecked Sendable {
     /// Samples received but not yet emitted.
     public var pending: Int { received - emitted }
 
+    /// Optional floor on the step size (model samples), set by callers when the GPU runs slower than
+    /// `plan.step` so startups, seeks and silence gaps don't emit a short chunk that guarantees an underrun.
+    public var minimumStep: Int = 0
+
+    /// Effective step this separator will wait for before processing.
+    public var effectiveStep: Int { min(max(plan.step, minimumStep), maximumStep) }
+
+    /// Samples needed before the next chunk can run.
+    public var requiredPending: Int { effectiveStep + plan.crossfade + plan.lookahead }
+
     /// True once there's enough audio for the next step.
-    public var canProcess: Bool { received - emitted >= plan.latency }
+    public var canProcess: Bool { received - emitted >= requiredPending }
 
     public func append(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int) {
         historyLeft.append(contentsOf: UnsafeBufferPointer(start: left, count: count))
@@ -222,7 +253,7 @@ public final class StreamingSeparator: @unchecked Sendable {
     /// behind, so a slow GPU costs latency rather than dropouts. Call only when `canProcess`.
     public func process() -> [[Float]] {
         precondition(canProcess)
-        let step = min(max(plan.step, received - emitted - plan.lookahead - plan.crossfade), maximumStep)
+        let step = min(max(effectiveStep, received - emitted - plan.lookahead - plan.crossfade), maximumStep)
         let fade = plan.crossfade
         let end = emitted + step + fade + plan.lookahead
         // Early in a stream there's less history than a full context. Pad it with silence so every
@@ -253,19 +284,37 @@ public final class StreamingSeparator: @unchecked Sendable {
         let channels = outputChannels
         var output = [[Float]](repeating: [], count: channels)
         var nextTail = [[Float]](repeating: [], count: channels)
-        for c in 0..<(channels - 2) {
-            let base = c * wanted.count
-            var block = Array(stems[base ..< base + step])
-            if tail.count == channels {
-                // Blend the previous chunk's estimate into this one.
-                for i in 0..<fade { block[i] = tail[c][i] + (block[i] - tail[c][i]) * fadeIn[i] }
+        let hasTail = tail.count == channels && fade > 0
+        stems.withUnsafeBufferPointer { stemsPtr in
+            let src = stemsPtr.baseAddress!
+            for c in 0..<(channels - 2) {
+                let base = src + c * wanted.count
+                var block = [Float](unsafeUninitializedCapacity: step) { dst, initialized in
+                    dst.baseAddress!.update(from: base, count: step)
+                    initialized = step
+                }
+                if hasTail {
+                    // Blend the previous chunk's estimate into this one: tail * fadeOut + block * fadeIn.
+                    block.withUnsafeMutableBufferPointer { dst in
+                        vDSP_vmma(tail[c], 1, fadeOut, 1, dst.baseAddress!, 1, fadeIn, 1, dst.baseAddress!, 1, vDSP_Length(fade))
+                    }
+                }
+                output[c] = block
+                nextTail[c] = [Float](unsafeUninitializedCapacity: fade) { dst, initialized in
+                    dst.baseAddress!.update(from: base + step, count: fade)
+                    initialized = fade
+                }
             }
-            output[c] = block
-            nextTail[c] = Array(stems[base + step ..< base + step + fade])
         }
         let mixStart = emitted - origin
-        output[channels - 2] = Array(historyLeft[mixStart ..< mixStart + step])
-        output[channels - 1] = Array(historyRight[mixStart ..< mixStart + step])
+        output[channels - 2] = [Float](unsafeUninitializedCapacity: step) { dst, initialized in
+            historyLeft.withUnsafeBufferPointer { dst.baseAddress!.update(from: $0.baseAddress! + mixStart, count: step) }
+            initialized = step
+        }
+        output[channels - 1] = [Float](unsafeUninitializedCapacity: step) { dst, initialized in
+            historyRight.withUnsafeBufferPointer { dst.baseAddress!.update(from: $0.baseAddress! + mixStart, count: step) }
+            initialized = step
+        }
         tail = nextTail
         emitted += step
 

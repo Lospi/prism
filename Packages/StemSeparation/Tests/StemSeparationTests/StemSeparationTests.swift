@@ -24,6 +24,48 @@ import Testing
         }
     }
 
+    @Test func stftSubrangeMatchesFullReconstruction() {
+        let transform = SpectralTransform(nFFT: 2048, hop: 512)
+        let length = 44_100
+        let signal = MLXRandom.uniform(low: -1, high: 1, [2, length])
+        let spectrum = transform.stft(signal)
+        let frames = spectrum.dim(1)
+        let full = transform.istft(spectrum, length: length)
+        let half = transform.nFFT / 2, hop = transform.hop
+        // Test left edge, interior (constant COLA fast path), and right edge.
+        for range in [0 ..< 4_096, 10_000 ..< 22_050, (length - 4_096) ..< length] {
+            let f0 = max(0, (range.lowerBound + half - transform.nFFT + hop) / hop)
+            let f1 = min(frames, (range.upperBound - 1 + half) / hop + 1)
+            let slice = transform.istft(spectrum[0..., f0 ..< f1, 0...], firstFrame: f0, totalFrames: frames, samples: range)
+            let expected = full[0..., range]
+            let error = abs(slice - expected).max().item(Float.self)
+            #expect(error < 1e-4, "range \(range): max error \(error)")
+        }
+    }
+
+    @Test(.enabled(if: reference != nil))
+    func minimumStepControlsReadinessAcrossResets() throws {
+        let separator = try ChunkSeparator(weights: Self.reference!, precision: .bfloat16)
+        let plan = StreamingPlan.seconds(context: 6, step: 1, lookahead: 0.5)
+        let stream = StreamingSeparator(separator: separator, plan: plan)
+        let samples = [Float](repeating: 0, count: plan.latency)
+
+        stream.minimumStep = 2 * plan.step
+        stream.append(left: samples, right: samples)
+        #expect(!stream.canProcess)
+        #expect(stream.requiredPending == plan.latency + plan.step)
+        stream.append(left: Array(samples.prefix(plan.step)), right: Array(samples.prefix(plan.step)))
+        #expect(stream.canProcess)
+
+        stream.reset()
+        #expect(stream.pending == 0)
+        #expect(stream.effectiveStep == 2 * plan.step)
+        stream.minimumStep = plan.context
+        #expect(stream.effectiveStep == plan.context - plan.lookahead - plan.crossfade - 88_200)
+        stream.minimumStep = 0
+        #expect(stream.requiredPending == plan.latency)
+    }
+
     @Test func stftMatchesFramingConvention() {
         // center=True: frame 0 is centred on sample 0, so a lone impulse there lands in frame 0 only.
         let transform = SpectralTransform(nFFT: 2048, hop: 512)
