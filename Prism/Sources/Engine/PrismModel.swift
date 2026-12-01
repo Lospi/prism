@@ -107,6 +107,34 @@ nonisolated enum SeparationModel: String, CaseIterable, Identifiable {
     }
 
     var isNative: Bool { self != .roformer }
+
+    /// Cheap check that the system pieces a native model needs are present. False for RoFormer.
+    var hasNativeAssets: Bool {
+        switch self {
+        case .roformer: false
+        case .appleAudioMix: NativeAudioMix.hasSystemAssets
+        case .appleSoundIsolation: NativeSoundIsolation.isComponentAvailable
+        }
+    }
+
+    /// Builds the model's separator off the main actor; nil for RoFormer.
+    @concurrent
+    func prepareNativeSeparator() async throws -> (any NativeSeparator)? {
+        switch self {
+        case .roformer: nil
+        case .appleAudioMix: try await NativeAudioMix.prepare()
+        case .appleSoundIsolation: try await NativeSoundIsolation.prepare()
+        }
+    }
+
+    /// Synchronous variant for the CLI live test; nil for RoFormer.
+    func makeNativeSeparator() throws -> (any NativeSeparator)? {
+        switch self {
+        case .roformer: nil
+        case .appleAudioMix: try NativeAudioMix()
+        case .appleSoundIsolation: try NativeSoundIsolation()
+        }
+    }
 }
 
 @Observable
@@ -203,30 +231,20 @@ final class PrismModel {
         refreshSources()
 
         if let saved = UserDefaults.standard.string(forKey: "separationModel"),
-           let model = SeparationModel(rawValue: saved), model.isNative {
-            let canProbe = switch model {
-            case .appleAudioMix: NativeAudioMix.hasSystemAssets
-            case .appleSoundIsolation: NativeSoundIsolation.isComponentAvailable
-            case .roformer: false
-            }
-            if canProbe {
-                separationModel = model
-                stems = stemCatalogue
-            }
+           let model = SeparationModel(rawValue: saved), model.isNative, model.hasNativeAssets {
+            separationModel = model
+            stems = stemCatalogue
         }
 
-        if NativeAudioMix.hasSystemAssets {
-            probeNativeModel(.appleAudioMix) { _ = try await NativeAudioMix.prepare() }
-        }
-        if NativeSoundIsolation.isComponentAvailable {
-            probeNativeModel(.appleSoundIsolation) { _ = try await NativeSoundIsolation.prepare() }
+        for model in SeparationModel.allCases where model.isNative && model.hasNativeAssets {
+            probeNativeModel(model)
         }
     }
 
-    private func probeNativeModel(_ model: SeparationModel, prepare: @escaping @Sendable () async throws -> Void) {
+    private func probeNativeModel(_ model: SeparationModel) {
         Task { [weak self] in
             do {
-                try await prepare()
+                _ = try await model.prepareNativeSeparator()
                 guard let self else { return }
                 availableNativeModels.insert(model)
                 if separationModel == model, status == .loading { rebuild() }
@@ -562,12 +580,8 @@ final class PrismModel {
             status = .loading
             preparationTask = Task {
                 do {
-                    let prepared: any NativeSeparator = switch targetModel {
-                    case .appleAudioMix: try await NativeAudioMix.prepare()
-                    case .appleSoundIsolation: try await NativeSoundIsolation.prepare()
-                    case .roformer: preconditionFailure("Expected a native separation model")
-                    }
-                    guard !Task.isCancelled else { return }
+                    let prepared = try await targetModel.prepareNativeSeparator()
+                    guard !Task.isCancelled, let prepared else { return }
                     startEngine(backend: .native(prepared), processes: processes)
                 } catch {
                     guard !Task.isCancelled else { return }

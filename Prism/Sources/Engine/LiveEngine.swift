@@ -387,7 +387,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         let toModel = rate == modelRate ? nil : StreamResampler(from: rate, to: modelRate, channels: 2)
         let fromModel = rate == modelRate ? nil : StreamResampler(from: modelRate, to: rate, channels: slotCount * 2)
         if rate != modelRate && (toModel == nil || fromModel == nil) {
-            throw NativeAudioGraph.Failure(operation: "\(separator.model.title) could not convert the output device’s sample rate.")
+            throw NativeSeparatorFailure(operation: "\(separator.model.title) could not convert the output device’s sample rate.")
         }
 
         var pending: [[Float]] = [[], []]

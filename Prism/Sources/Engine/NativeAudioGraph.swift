@@ -8,17 +8,13 @@ nonisolated final class NativeAudioGraph {
     static let sampleRate = 48_000.0
     static let blockSize = 1_024
     private static let channels = 4
-
-    struct Failure: LocalizedError {
-        let operation: String
-        var errorDescription: String? { operation }
-    }
+    private static let name = "Apple Audio Mix"
 
     private static let tuningDirectory = URL(fileURLWithPath:
         "/System/Library/Audio/Tunings/Generic/CinematicSeparation/Tunings")
     private static let tuning = tuningDirectory.appendingPathComponent("separate_and_remix_music")
     private let unit: AudioUnit
-    private let input: UnsafeMutablePointer<Float>
+    private let input: NativeUnitInput
     private let output: AVAudioPCMBuffer
     private var sampleTime: Double = 0
     let latencyFrames: Int
@@ -47,11 +43,11 @@ nonisolated final class NativeAudioGraph {
         try Self.setReference(Self.presets(for: node), property: 0x61757370, on: graph, operation: "load presets")
 
         guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(Self.channels)) else {
-            throw Failure(operation: "Could not configure the Apple Audio Mix channel layout.")
+            throw NativeSeparatorFailure(operation: "Could not configure the Apple Audio Mix channel layout.")
         }
         let format = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channelLayout: layout)
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(Self.blockSize)) else {
-            throw Failure(operation: "Could not allocate the Apple Audio Mix buffer.")
+            throw NativeSeparatorFailure(operation: "Could not allocate the Apple Audio Mix buffer.")
         }
         output.frameLength = output.frameCapacity
         var stream = format.streamDescription.pointee
@@ -60,44 +56,42 @@ nonisolated final class NativeAudioGraph {
                                                 &stream, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)), "set format")
         }
 
-        let input = UnsafeMutablePointer<Float>.allocate(capacity: Self.channels * Self.blockSize)
-        var keepInput = false
-        defer { if !keepInput { input.deallocate() } }
-        var callback = AURenderCallbackStruct(inputProc: Self.renderInput, inputProcRefCon: input)
-        try Self.check(AudioUnitSetProperty(graph, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
-                                            &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)), "set input callback")
+        let input = NativeUnitInput(channels: Self.channels, frames: Self.blockSize)
+        try Self.check(input.attach(to: graph), "set input callback")
         try Self.check(AudioUnitInitialize(graph), "initialize")
-
-        var latency = 0.0
-        var size = UInt32(MemoryLayout<Double>.size)
-        try Self.check(AudioUnitGetProperty(graph, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0,
-                                            &latency, &size), "read latency")
-        guard latency > 0, latency < 2 else {
-            throw Failure(operation: "Apple Audio Mix returned an unsupported model latency.")
-        }
-        latencyFrames = Int((latency * Self.sampleRate).rounded())
+        latencyFrames = try NativeUnitInput.latencyFrames(
+            of: graph, sampleRate: Self.sampleRate, backend: Self.name,
+            unsupported: "Apple Audio Mix returned an unsupported model latency.")
         self.unit = graph
         self.input = input
         self.output = output
-        keepInput = true
         keepGraph = true
     }
 
     deinit {
+        // `input` is released after this body, once the unit can no longer call back into it.
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
-        input.deallocate()
     }
 
-    func process(_ stereo: [SIMD2<Float>]) throws -> [SIMD2<Float>] {
+    func process(left: ArraySlice<Float>, right: ArraySlice<Float>,
+                 vocalsLeft: UnsafeMutablePointer<Float>, vocalsRight: UnsafeMutablePointer<Float>) throws {
         let frames = Self.blockSize
-        precondition(stereo.count == frames)
-        for (index, sample) in stereo.enumerated() {
-            let mid = (sample.x + sample.y) * 0.5
-            input[index] = mid                                   // W
-            input[frames + index] = (sample.x - sample.y) * 0.5   // Y
-            input[2 * frames + index] = 0                        // Z
-            input[3 * frames + index] = mid * 0.8660254            // X
+        precondition(left.count == frames && right.count == frames)
+        let wPlane = input.plane(0)
+        let yPlane = input.plane(1)
+        let xPlane = input.plane(3)
+        // Plane 2 (Z) stays zero from initialisation.
+        left.withUnsafeBufferPointer { lBuf in
+            right.withUnsafeBufferPointer { rBuf in
+                let l = lBuf.baseAddress!, r = rBuf.baseAddress!
+                for i in 0..<frames {
+                    let mid = (l[i] + r[i]) * 0.5
+                    wPlane[i] = mid
+                    yPlane[i] = (l[i] - r[i]) * 0.5
+                    xPlane[i] = mid * 0.8660254
+                }
+            }
         }
         output.frameLength = UInt32(frames)
         var timestamp = AudioTimeStamp()
@@ -111,30 +105,13 @@ nonisolated final class NativeAudioGraph {
         let rendered = UnsafeMutableAudioBufferListPointer(buffers)
         guard let mid = rendered[0].mData?.assumingMemoryBound(to: Float.self),
               let side = rendered[1].mData?.assumingMemoryBound(to: Float.self) else {
-            throw Failure(operation: "Apple Audio Mix returned no audio buffers.")
+            throw NativeSeparatorFailure(operation: "Apple Audio Mix returned no audio buffers.")
         }
-        return (0..<frames).map { SIMD2(mid[$0] + side[$0], mid[$0] - side[$0]) }
-    }
-
-    private static let renderInput: AURenderCallback = { context, _, _, _, frames, data in
-        guard let data, frames == UInt32(blockSize) else {
-            return kAudioUnitErr_InvalidPropertyValue
+        for i in 0..<frames {
+            let m = mid[i], s = side[i]
+            vocalsLeft[i] = m + s
+            vocalsRight[i] = m - s
         }
-        let buffers = UnsafeMutableAudioBufferListPointer(data)
-        guard buffers.count == channels else { return kAudioUnitErr_FormatNotSupported }
-        let source = context.assumingMemoryBound(to: Float.self)
-        let bytes = Int(frames) * MemoryLayout<Float>.size
-        for channel in buffers.indices {
-            let plane = source + channel * blockSize
-            if let destination = buffers[channel].mData {
-                guard buffers[channel].mDataByteSize >= UInt32(bytes) else { return kAudioUnitErr_InvalidPropertyValue }
-                memcpy(destination, plane, bytes)
-            } else {
-                buffers[channel].mData = UnsafeMutableRawPointer(plane)
-            }
-            buffers[channel].mDataByteSize = UInt32(bytes)
-        }
-        return noErr
     }
 
     private static func open(type: OSType, subtype: OSType) throws -> AudioUnit {
@@ -142,16 +119,16 @@ nonisolated final class NativeAudioGraph {
                                                     componentManufacturer: kAudioUnitManufacturer_Apple,
                                                     componentFlags: 0, componentFlagsMask: 0)
         guard let component = AudioComponentFindNext(nil, &description) else {
-            throw Failure(operation: "This macOS build does not expose the Apple Audio Mix graph.")
+            throw NativeSeparatorFailure(operation: "This macOS build does not expose the Apple Audio Mix graph.")
         }
         var unit: AudioUnit?
         try check(AudioComponentInstanceNew(component, &unit), "open")
-        guard let unit else { throw Failure(operation: "Could not open Apple Audio Mix.") }
+        guard let unit else { throw NativeSeparatorFailure(operation: "Could not open Apple Audio Mix.") }
         return unit
     }
 
     private static func check(_ status: OSStatus, _ operation: String) throws {
-        guard status == noErr else { throw Failure(operation: "Apple Audio Mix could not \(operation) (\(status)).") }
+        try NativeSeparatorFailure.check(status, name, operation)
     }
 
     private static func setReference(_ value: CFTypeRef, property: AudioUnitPropertyID, on unit: AudioUnit,
@@ -167,7 +144,7 @@ nonisolated final class NativeAudioGraph {
     private static func plist(_ ext: String) throws -> [String: Any] {
         let data = try Data(contentsOf: tuning.appendingPathExtension(ext))
         guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            throw Failure(operation: "This macOS build has an unsupported Apple Audio Mix configuration.")
+            throw NativeSeparatorFailure(operation: "This macOS build has an unsupported Apple Audio Mix configuration.")
         }
         return plist
     }
@@ -175,7 +152,7 @@ nonisolated final class NativeAudioGraph {
     private static func properties(for node: String) throws -> CFDictionary {
         let boxes = try plist("propstrip")["Boxes"] as? [[String: Any]]
         guard let box = boxes?.first(where: { $0["Name"] as? String == node }) else {
-            throw Failure(operation: "An Apple Audio Mix model configuration is missing.")
+            throw NativeSeparatorFailure(operation: "An Apple Audio Mix model configuration is missing.")
         }
         return ["Boxes": [box]] as CFDictionary
     }
@@ -184,7 +161,7 @@ nonisolated final class NativeAudioGraph {
         let strips = try plist("austrip")["strips"] as? [[String: Any]]
         let effects = strips?.first?["effects"] as? [[String: Any]]
         guard let effect = effects?.first(where: { $0["displayname"] as? String == node }) else {
-            throw Failure(operation: "An Apple Audio Mix model preset is missing.")
+            throw NativeSeparatorFailure(operation: "An Apple Audio Mix model preset is missing.")
         }
         return ["strips": [["effects": [effect]]]] as CFDictionary
     }

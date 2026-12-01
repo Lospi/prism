@@ -46,12 +46,10 @@ enum LiveTest {
                                            output: (end - plan.step - plan.crossfade)..<end)
                 }
                 backend = .roformer(separator, plan)
-            case .appleAudioMix:
+            case .appleAudioMix, .appleSoundIsolation:
                 print("Loading \(model.title)")
-                backend = .native(try NativeAudioMix())
-            case .appleSoundIsolation:
-                print("Loading \(model.title)")
-                backend = .native(try NativeSoundIsolation())
+                guard let separator = try model.makeNativeSeparator() else { return 1 }
+                backend = .native(separator)
             }
 
             let player = Process()
