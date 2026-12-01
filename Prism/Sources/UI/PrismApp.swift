@@ -129,7 +129,7 @@ struct PrismApp: App {
     }
 }
 
-private extension Notification.Name {
+extension Notification.Name {
     static let prismReopenMainWindow = Notification.Name("com.mattfalconer.Prism.reopenMainWindow")
 }
 
@@ -137,44 +137,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let model = PrismModel()
     static let visibility = AppVisibility()
 
-    private var isDuplicateInstance = false
     private var reopenObserver: NSObjectProtocol?
 
-    private static var runningOtherInstance: NSRunningApplication? {
-        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return nil }
-        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .first(where: { $0.processIdentifier != getpid() })
-    }
-
     func applicationWillFinishLaunching(_ notification: Notification) {
-        // Two copies would both tap and play the same app, which sounds like an echo. Check before
-        // promoting to .regular so a duplicate launch never flashes a second Dock icon.
-        if Self.runningOtherInstance != nil {
-            isDuplicateInstance = true
-            return
-        }
         if Self.visibility.showsInDock {
             NSApp.setActivationPolicy(.regular)
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let other = Self.runningOtherInstance {
-            DistributedNotificationCenter.default().postNotificationName(
-                .prismReopenMainWindow,
-                object: Bundle.main.bundleIdentifier,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-            other.activate()
-            NSApp.terminate(nil)
-            return
-        }
-        guard !isDuplicateInstance else {
-            NSApp.terminate(nil)
-            return
-        }
-
         reopenObserver = DistributedNotificationCenter.default().addObserver(
             forName: .prismReopenMainWindow,
             object: Bundle.main.bundleIdentifier,
