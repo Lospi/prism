@@ -24,6 +24,8 @@
 	<string>public.app-category.music</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>LSUIElement</key>
+	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Prism shows what's playing in Spotify or Music, and plays, pauses and skips from its window.</string>
 	<key>NSAudioCaptureUsageDescription</key>
