@@ -55,6 +55,8 @@ open Prism.xcodeproj
 
 Choose your own team under Signing & Capabilities (or set `DEVELOPMENT_TEAM` in `project.yml`), then run. The first time Prism listens to an app, macOS asks for permission to capture its audio.
 
+Use a **Release** build for performance measurements so Xcode optimizes the Swift packages as well as the app.
+
 `Packages/StemSeparation` is a standalone Swift package. Its tests that need the model read file paths from environment variables; see the top of `StemSeparationTests.swift`.
 
 ## Licence
