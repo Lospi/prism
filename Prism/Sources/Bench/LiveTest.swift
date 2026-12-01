@@ -38,9 +38,14 @@ enum LiveTest {
             case .roformer:
                 print("Loading \(model.title) (\(mode.title): \(mode.plan))")
                 let separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
-                let warm = [Float](repeating: 1e-4, count: mode.plan.context)
-                warm.withUnsafeBufferPointer { _ = separator.separate(left: $0.baseAddress!, right: $0.baseAddress!, count: mode.plan.context) }
-                backend = .roformer(separator, mode.plan)
+                let plan = mode.plan
+                let warm = [Float](repeating: 1e-4, count: plan.context)
+                let end = plan.context - plan.lookahead
+                warm.withUnsafeBufferPointer {
+                    _ = separator.separate(left: $0.baseAddress!, right: $0.baseAddress!, count: plan.context,
+                                           output: (end - plan.step - plan.crossfade)..<end)
+                }
+                backend = .roformer(separator, plan)
             case .appleAudioMix:
                 print("Loading \(model.title)")
                 backend = .native(try NativeAudioMix())

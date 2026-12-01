@@ -486,8 +486,10 @@ final class PrismModel {
         // Leave room to reuse a chunk of GPU buffers while returning unused memory to the system.
         Memory.cacheLimit = 1_600_000_000
         let silence = [Float](repeating: 1e-4, count: plan.context)
+        let emitEnd = plan.context - plan.lookahead
+        let wanted = (emitEnd - plan.step - plan.crossfade) ..< emitEnd
         silence.withUnsafeBufferPointer { s in
-            _ = separator.separate(left: s.baseAddress!, right: s.baseAddress!, count: plan.context)
+            _ = separator.separate(left: s.baseAddress!, right: s.baseAddress!, count: plan.context, output: wanted)
         }
         return separator
     }

@@ -10,6 +10,9 @@ struct SpectralTransform {
     let hop: Int
     private let window: MLXArray
     private let windowSquared: [Float]
+    private let leftPadIndices: MLXArray
+    /// Exact overlap-added squared Hann envelope in the interior (when `nFFT / hop >= 3`).
+    private let interiorEnvelope: Float?
 
     init(nFFT: Int, hop: Int) {
         precondition(nFFT % hop == 0, "nFFT must be a multiple of hop")
@@ -18,6 +21,10 @@ struct SpectralTransform {
         let hann = (0..<nFFT).map { 0.5 - 0.5 * cos(2 * Float.pi * Float($0) / Float(nFFT)) }
         window = MLXArray(hann)
         windowSquared = hann.map { $0 * $0 }
+        let pad = nFFT / 2
+        leftPadIndices = MLXArray((1...pad).reversed().map(Int32.init))
+        let k = nFFT / hop
+        interiorEnvelope = k >= 3 ? Float(3 * k) / 8 : nil
     }
 
     private var blocksPerFrame: Int { nFFT / hop }
@@ -31,7 +38,7 @@ struct SpectralTransform {
         let pad = nFFT / 2
         precondition(length > pad, "signal too short for reflect padding")
         // Reflect padding mirrors around the edge samples without repeating them.
-        let left = signal.take(MLXArray((1...pad).reversed().map(Int32.init)), axis: 1)
+        let left = signal.take(leftPadIndices, axis: 1)
         let right = signal.take(MLXArray((length - pad - 1 ..< length - 1).reversed().map(Int32.init)), axis: 1)
         let padded = concatenated([left, signal, right], axis: 1)
 
@@ -65,16 +72,66 @@ struct SpectralTransform {
         // Padded position p = n + nFFT/2 sits at p − firstFrame·hop in `signal`.
         let start = samples.lowerBound + nFFT / 2 - firstFrame * hop
         precondition(start >= 0 && start + samples.count <= signal.dim(1), "the frames don't cover the samples")
-        let envelope = squaredWindowEnvelope(frames: totalFrames)[samples.lowerBound + nFFT / 2 ..< samples.upperBound + nFFT / 2]
-        return signal[0..., start ..< start + samples.count] / maximum(MLXArray(Array(envelope)), 1e-11)
+        let slice = signal[0..., start ..< start + samples.count]
+        let envStart = samples.lowerBound + nFFT / 2
+        let envEnd = samples.upperBound + nFFT / 2
+        // For a periodic Hann window with k >= 3, every interior sample has an exact constant envelope (3k/8).
+        if let constant = interiorEnvelope, envStart >= (k - 1) * hop, envEnd <= totalFrames * hop {
+            return slice / constant
+        }
+        let envelope = squaredWindowEnvelope(frames: totalFrames, range: envStart ..< envEnd)
+        return slice / maximum(MLXArray(envelope), 1e-11)
     }
 
-    /// Overlap-added squared window, which `istft` divides out for perfect reconstruction.
-    private func squaredWindowEnvelope(frames: Int) -> [Float] {
-        var envelope = [Float](repeating: 0, count: (frames - 1) * hop + nFFT)
-        for f in 0..<frames {
-            let offset = f * hop
-            for n in 0..<nFFT { envelope[offset + n] += windowSquared[n] }
+    /// Overlap-added squared window over `range`, which `istft` divides out for perfect reconstruction.
+    private func squaredWindowEnvelope(frames: Int, range: Range<Int>) -> [Float] {
+        let count = range.count
+        guard count > 0 else { return [] }
+        let k = blocksPerFrame
+        let interiorStart = (k - 1) * hop
+        let interiorEnd = frames * hop
+        if let constant = interiorEnvelope, interiorStart < interiorEnd {
+            var envelope = [Float](repeating: constant, count: count)
+            // Left edge: positions < (k - 1) * hop
+            let leftEnd = min(range.upperBound, interiorStart)
+            if range.lowerBound < leftEnd {
+                for p in range.lowerBound ..< leftEnd {
+                    var sum: Float = 0
+                    let fMax = min(frames - 1, p / hop)
+                    for f in 0 ... fMax {
+                        let idx = p - f * hop
+                        if idx < nFFT { sum += windowSquared[idx] }
+                    }
+                    envelope[p - range.lowerBound] = sum
+                }
+            }
+            // Right edge: positions >= frames * hop
+            let rightStart = max(range.lowerBound, interiorEnd)
+            if rightStart < range.upperBound {
+                for p in rightStart ..< range.upperBound {
+                    var sum: Float = 0
+                    let fMin = max(0, (p - nFFT) / hop + 1)
+                    if fMin <= frames - 1 {
+                        for f in fMin ... (frames - 1) {
+                            let idx = p - f * hop
+                            if idx >= 0 && idx < nFFT { sum += windowSquared[idx] }
+                        }
+                    }
+                    envelope[p - range.lowerBound] = sum
+                }
+            }
+            return envelope
+        }
+        var envelope = [Float](repeating: 0, count: count)
+        let fMin = max(0, (range.lowerBound - nFFT) / hop + 1)
+        let fMax = min(frames - 1, (range.upperBound - 1) / hop)
+        if fMin <= fMax {
+            for f in fMin ... fMax {
+                let offset = f * hop
+                let lo = max(range.lowerBound, offset)
+                let hi = min(range.upperBound, offset + nFFT)
+                for p in lo ..< hi { envelope[p - range.lowerBound] += windowSquared[p - offset] }
+            }
         }
         return envelope
     }
