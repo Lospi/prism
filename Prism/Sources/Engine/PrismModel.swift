@@ -553,9 +553,12 @@ final class PrismModel {
                 MainActor.assumeIsolated { self?.processesChanged() }
             },
         ]
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateStats() }
         }
+        // Keep sampling while AppKit tracks a fader drag or an open menu.
+        RunLoop.main.add(timer, forMode: .common)
+        statsTimer = timer
     }
 
     private func processesChanged() {
