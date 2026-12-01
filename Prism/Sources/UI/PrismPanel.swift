@@ -7,6 +7,7 @@ enum Palette {
 
 struct PrismPanel: View {
     @Bindable var model: PrismModel
+    var visibility: AppVisibility = AppDelegate.visibility
 
     var body: some View {
         VStack(spacing: 14) {
@@ -29,7 +30,7 @@ struct PrismPanel: View {
                     }
                 }
             }
-            Footer(model: model)
+            Footer(model: model, visibility: visibility)
         }
         .animation(.smooth(duration: 0.45), value: model.showsSetup)
         .padding(16)
@@ -326,7 +327,7 @@ private struct RowButton: View {
 
 private struct Footer: View {
     @Bindable var model: PrismModel
-    @AppStorage("showsMenuBarIcon") private var showsMenuBarIcon = true
+    let visibility: AppVisibility
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -360,7 +361,10 @@ private struct Footer: View {
                 ReportProblemButton()
                 Divider()
                 Toggle("Open at Login", isOn: Binding(get: { model.launchesAtLogin }, set: { model.launchesAtLogin = $0 }))
-                Toggle("Show in Menu Bar", isOn: $showsMenuBarIcon)
+                Toggle("Show in Dock", isOn: Binding(get: { visibility.showsInDock }, set: { visibility.setShowsInDock($0) }))
+                    .disabled(!visibility.canToggleDock)
+                Toggle("Show in Menu Bar", isOn: Binding(get: { visibility.showsMenuBarIcon }, set: { visibility.setShowsMenuBarIcon($0) }))
+                    .disabled(!visibility.canToggleMenuBarIcon)
                 Divider()
                 Button("Quit Prism") { NSApp.terminate(nil) }.keyboardShortcut("q")
             } label: {
