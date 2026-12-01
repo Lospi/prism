@@ -1,6 +1,7 @@
 import Foundation
 
-/// A prepared pair travels to one LiveEngine worker, which alone renders and resets the graphs.
+/// A prepared single-stage Audio Mix (`D_FOA`) separator. Travels to one LiveEngine worker,
+/// which alone renders and resets the graph.
 nonisolated final class NativeAudioMix: @unchecked Sendable {
     static let sampleRate = NativeAudioGraph.sampleRate
     static let blockSize = NativeAudioGraph.blockSize
@@ -9,9 +10,7 @@ nonisolated final class NativeAudioMix: @unchecked Sendable {
 
     private let directory: URL
     private var dialogue: NativeAudioGraph
-    private var music: NativeAudioGraph
-    private var dialogueDelay: StereoDelay
-    private var musicDelay: StereoDelay
+    private var delay: StereoDelay
     private var priming: Int
     let latencyFrames: Int
 
@@ -27,32 +26,27 @@ nonisolated final class NativeAudioMix: @unchecked Sendable {
                                                 attributes: [.posixPermissions: 0o700])
         do {
             dialogue = try NativeAudioGraph(node: "aunnet_dialog", directory: directory)
-            music = try NativeAudioGraph(node: "aunnet_music", directory: directory)
         } catch {
             try? FileManager.default.removeItem(at: directory)
             throw error
         }
         self.directory = directory
-        dialogueDelay = StereoDelay(frames: dialogue.latencyFrames)
-        musicDelay = StereoDelay(frames: music.latencyFrames)
-        latencyFrames = dialogue.latencyFrames + music.latencyFrames
+        delay = StereoDelay(frames: dialogue.latencyFrames)
+        latencyFrames = dialogue.latencyFrames
         priming = latencyFrames
     }
 
     deinit { try? FileManager.default.removeItem(at: directory) }
 
     func reset() throws {
-        // AudioUnitReset leaves the neural networks' temporal state in place on tested builds.
-        // Recreate both graphs on the worker so no audio from the previous track leaks through.
+        // AudioUnitReset leaves the neural network's temporal state in place on tested builds.
+        // Recreate the graph on the worker so no audio from the previous track leaks through.
         let newDialogue = try NativeAudioGraph(node: "aunnet_dialog", directory: directory)
-        let newMusic = try NativeAudioGraph(node: "aunnet_music", directory: directory)
-        guard newDialogue.latencyFrames == dialogue.latencyFrames, newMusic.latencyFrames == music.latencyFrames else {
+        guard newDialogue.latencyFrames == dialogue.latencyFrames else {
             throw NativeAudioGraph.Failure(operation: "Apple Audio Mix changed its latency while resetting.")
         }
         dialogue = newDialogue
-        music = newMusic
-        dialogueDelay.reset()
-        musicDelay.reset()
+        delay.reset()
         priming = latencyFrames
     }
 
@@ -60,18 +54,16 @@ nonisolated final class NativeAudioMix: @unchecked Sendable {
     func process(left: ArraySlice<Float>, right: ArraySlice<Float>) throws -> [[Float]] {
         let stereo = zip(left, right).map { SIMD2($0, $1) }
         let voice = try dialogue.process(stereo)
-        let aligned = stereo.map { dialogueDelay.push($0) }
-        let backing = try music.process(zip(aligned, voice).map { $0 - $1 })
-        let dry = aligned.map { musicDelay.push($0) }
+        let dry = stereo.map { delay.push($0) }
         let skip = min(priming, Self.blockSize)
         priming -= skip
 
         var stems = [[Float]](repeating: [], count: 6)
         for index in skip..<Self.blockSize {
-            let instrumental = backing[index]
+            let vocal = voice[index]
             let original = dry[index]
-            let vocal = original - instrumental
-            guard instrumental.x.isFinite, instrumental.y.isFinite else {
+            let instrumental = original - vocal
+            guard vocal.x.isFinite, vocal.y.isFinite, instrumental.x.isFinite, instrumental.y.isFinite else {
                 throw NativeAudioGraph.Failure(operation: "Apple Audio Mix produced invalid audio.")
             }
             stems[0].append(vocal.x)
@@ -91,6 +83,7 @@ nonisolated final class NativeAudioMix: @unchecked Sendable {
         init(frames: Int) { samples = [SIMD2<Float>](repeating: .zero, count: frames) }
 
         mutating func push(_ sample: SIMD2<Float>) -> SIMD2<Float> {
+            guard !samples.isEmpty else { return sample }
             let delayed = samples[index]
             samples[index] = sample
             index += 1

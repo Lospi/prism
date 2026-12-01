@@ -25,10 +25,8 @@ nonisolated final class NativeAudioGraph {
 
     static var hasSystemAssets: Bool {
         let system = tuningDirectory.deletingLastPathComponent()
-        let models = ["D_FOA", "D_Music"].flatMap { model in
-            ["aufx-nnet-appl.plist", "vi-nnet.mil", "weights/vi-nnet.weight.bin"].map {
-                system.appendingPathComponent("shared/\(model)/AU/\($0)")
-            }
+        let models = ["aufx-nnet-appl.plist", "vi-nnet.mil", "weights/vi-nnet.weight.bin"].map {
+            system.appendingPathComponent("shared/D_FOA/AU/\($0)")
         }
         return (models + ["propstrip", "austrip"].map(tuning.appendingPathExtension))
             .allSatisfy { FileManager.default.isReadableFile(atPath: $0.path) }
