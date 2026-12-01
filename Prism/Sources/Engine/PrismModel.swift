@@ -216,6 +216,9 @@ final class PrismModel {
     private var silentSince: Date?
     /// Rebuilds the tap if the output device's sample rate changes under it (AirPods switching to a call).
     private var rateListener: AudioListener?
+    private var outputNominalRate = 0.0
+    /// Coalesces rapid Core Audio route/process notifications so device switches don't rebuild twice.
+    private var rebuildTask: Task<Void, Never>?
 
     var isOn: Bool { status != .off }
     var isFailed: Bool { if case .failed = status { true } else { false } }
@@ -513,6 +516,8 @@ final class PrismModel {
     }
 
     func turnOff() {
+        rebuildTask?.cancel()
+        rebuildTask = nil
         preparationTask?.cancel()
         preparationTask = nil
         downloadTask?.cancel()
@@ -542,7 +547,7 @@ final class PrismModel {
         let system = AudioObjectID(kAudioObjectSystemObject)
         listeners = [
             AudioObjects.listen(system, kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in
-                MainActor.assumeIsolated { self?.rebuild() }
+                MainActor.assumeIsolated { self?.scheduleRebuild() }
             },
             AudioObjects.listen(system, kAudioHardwarePropertyProcessObjectList) { [weak self] in
                 MainActor.assumeIsolated { self?.processesChanged() }
@@ -556,10 +561,32 @@ final class PrismModel {
     private func processesChanged() {
         refreshSources()
         guard isOn, source.target != .system else { return }
-        if ProcessTap.processes(for: source.target) != tappedProcesses { rebuild() }
+        if ProcessTap.processes(for: source.target) != tappedProcesses { scheduleRebuild() }
+    }
+
+    /// Coalesces bursts of route, sample-rate and process notifications (e.g. AirPods connecting).
+    private func scheduleRebuild() {
+        guard isOn else { return }
+        rebuildTask?.cancel()
+        rebuildTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            rebuildTask = nil
+            if let engine {
+                let device = AudioObjects.defaultOutputDevice
+                if device == engine.outputDeviceID,
+                   AudioObjects.sampleRate(device) == outputNominalRate,
+                   Set(ProcessTap.processes(for: source.target)) == Set(tappedProcesses) {
+                    return
+                }
+            }
+            rebuild()
+        }
     }
 
     private func rebuild() {
+        rebuildTask?.cancel()
+        rebuildTask = nil
         guard isOn, usesNativeModel ? availableNativeModels.contains(separationModel) && !isFailed : separator != nil else { return }
         preparationTask?.cancel()
         preparationTask = nil
@@ -602,9 +629,10 @@ final class PrismModel {
             MeterHub.shared.engine = engine
             applyGains()
             if nowPlaying.supportsTransport { engine.setHold(!nowPlaying.isPlaying && nowPlaying.track != nil) }
+            outputNominalRate = AudioObjects.sampleRate(engine.outputDeviceID)
             try engine.start()
             rateListener = AudioObjects.listen(engine.outputDeviceID, kAudioDevicePropertyNominalSampleRate) { [weak self] in
-                MainActor.assumeIsolated { self?.rebuild() }
+                MainActor.assumeIsolated { self?.scheduleRebuild() }
             }
             status = .live
             perf.begin(mode: mode, engine: engine, source: source.name)
