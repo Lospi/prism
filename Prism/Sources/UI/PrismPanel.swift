@@ -454,9 +454,10 @@ private struct StatusLabel: View {
         case .failed: return "Couldn't start"
         case .live:
             guard let stats = model.stats else { return "Listening" }
-            if model.nowPlaying.supportsTransport && !model.nowPlaying.isPlaying { return "Paused · \(model.mode.title)" }
+            let label = model.usesNativeModel ? model.separationModel.shortTitle : model.mode.title
+            if model.nowPlaying.supportsTransport && !model.nowPlaying.isPlaying { return "Paused · \(label)" }
             if !stats.playing { return stats.receivingAudio ? "Separating…" : "Listening" }
-            return String(format: "%.1f s behind · %@", stats.latency, model.mode.title)
+            return String(format: "%.1f s behind · %@", stats.latency, label)
         }
     }
 

@@ -3,7 +3,7 @@ import AVFoundation
 import Foundation
 import StemSeparation
 
-/// `Prism --live-test <audio> [--offset s] [--seconds s] [--model roformer|appleAudioMix] [--mode balanced] [--out dir]`
+/// `Prism --live-test <audio> [--offset s] [--seconds s] [--model roformer|appleAudioMix|appleSoundIsolation] [--mode balanced] [--out dir]`
 ///
 /// The whole live path without a sound: plays an excerpt with `afplay`, taps that process (which
 /// mutes it), runs the real engine with the speakers silenced, records what would have played
@@ -19,7 +19,7 @@ enum LiveTest {
         let seconds = value("--seconds").flatMap(Double.init) ?? 30
         let mode = value("--mode").flatMap(LatencyMode.init(rawValue:)) ?? .balanced
         guard let model = SeparationModel(rawValue: value("--model") ?? "roformer") else {
-            print("Unknown separation model. Use roformer or appleAudioMix.")
+            print("Unknown separation model. Use roformer, appleAudioMix, or appleSoundIsolation.")
             return 1
         }
         let out = URL(fileURLWithPath: value("--out") ?? NSTemporaryDirectory())
@@ -43,7 +43,10 @@ enum LiveTest {
                 backend = .roformer(separator, mode.plan)
             case .appleAudioMix:
                 print("Loading \(model.title)")
-                backend = .appleAudioMix(try NativeAudioMix())
+                backend = .native(try NativeAudioMix())
+            case .appleSoundIsolation:
+                print("Loading \(model.title)")
+                backend = .native(try NativeSoundIsolation())
             }
 
             let player = Process()
@@ -96,10 +99,10 @@ enum LiveTest {
             if tap.sampleRate != 44_100, let resampler = StreamResampler(from: tap.sampleRate, to: 44_100, channels: 2) {
                 output = resampler.process(recorded)
             }
-            let variant = model == .appleAudioMix ? model.rawValue : mode.rawValue
+            let variant = model.isNative ? model.rawValue : mode.rawValue
             let outputURL = out.appendingPathComponent("live-\(variant)-\(preset).wav")
             try writeWAV(output, rate: 44_100, to: outputURL)
-            if model == .appleAudioMix, preset == "instrumental" {
+            if model.isNative, preset == "instrumental" {
                 guard maxLatency > 0, output.contains(where: { channel in channel.contains { abs($0) > 1e-6 } }) else {
                     print("The native model did not produce audible output.")
                     return 1

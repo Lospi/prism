@@ -18,23 +18,30 @@ nonisolated final class LiveEngine: @unchecked Sendable {
 
     enum Backend: Sendable {
         case roformer(ChunkSeparator, StreamingPlan)
-        case appleAudioMix(NativeAudioMix)
+        case native(any NativeSeparator)
+
+        var model: SeparationModel {
+            switch self {
+            case .roformer: .roformer
+            case .native(let separator): separator.model
+            }
+        }
 
         var stemNames: [String] {
             switch self {
             case .roformer(let separator, _): separator.config.instruments
-            case .appleAudioMix: NativeAudioMix.stemNames
+            case .native(let separator): separator.stemNames
             }
         }
 
-        var isNative: Bool { if case .appleAudioMix = self { true } else { false } }
+        var isNative: Bool { if case .native = self { true } else { false } }
 
         var plan: StreamingPlan {
             switch self {
             case .roformer(_, let plan): return plan
-            case .appleAudioMix(let separator):
-                let step = Double(NativeAudioMix.blockSize) / NativeAudioMix.sampleRate
-                let lookahead = Double(separator.latencyFrames) / NativeAudioMix.sampleRate
+            case .native(let separator):
+                let step = Double(separator.blockSize) / separator.sampleRate
+                let lookahead = Double(separator.latencyFrames) / separator.sampleRate
                 return .seconds(context: step + lookahead, step: step, lookahead: lookahead, crossfade: 0)
             }
         }
@@ -44,6 +51,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     private let backend: Backend
     private let silenceBatch: Int
     var isNative: Bool { backend.isNative }
+    var separationModel: SeparationModel { backend.model }
     private let inputRing: RingBuffer
     private let outputRing: RingBuffer
     private let rate: Double
@@ -160,7 +168,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             let engine = retained.takeRetainedValue()
             switch engine.backend {
             case .roformer(let separator, _): engine.work(separator: separator, plan: plan)
-            case .appleAudioMix(let separator):
+            case .native(let separator):
                 do {
                     try engine.work(native: separator)
                 } catch {
@@ -373,13 +381,13 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         }
     }
 
-    private func work(native separator: NativeAudioMix) throws {
-        let modelRate = NativeAudioMix.sampleRate
-        let blockSize = NativeAudioMix.blockSize
+    private func work(native separator: any NativeSeparator) throws {
+        let modelRate = separator.sampleRate
+        let blockSize = separator.blockSize
         let toModel = rate == modelRate ? nil : StreamResampler(from: rate, to: modelRate, channels: 2)
         let fromModel = rate == modelRate ? nil : StreamResampler(from: modelRate, to: rate, channels: slotCount * 2)
         if rate != modelRate && (toModel == nil || fromModel == nil) {
-            throw NativeAudioGraph.Failure(operation: "Apple Audio Mix could not convert the output device’s sample rate.")
+            throw NativeAudioGraph.Failure(operation: "\(separator.model.title) could not convert the output device’s sample rate.")
         }
 
         var pending: [[Float]] = [[], []]

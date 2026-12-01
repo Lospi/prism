@@ -109,7 +109,7 @@ final class PerfRecorder {
         sysctlbyname("hw.model", &model, &size, nil, 0)
         let plan = engine.stats.plan
         write(["type": "session", "time": Date().timeIntervalSince1970 * 1000, "machine": String(cString: model),
-               "os": ProcessInfo.processInfo.operatingSystemVersionString, "mode": engine.isNative ? SeparationModel.appleAudioMix.rawValue : mode.rawValue,
+               "os": ProcessInfo.processInfo.operatingSystemVersionString, "mode": engine.isNative ? engine.separationModel.rawValue : mode.rawValue,
                "plan": plan.description, "step": Double(plan.step) / StreamingSeparator.sampleRate,
                "device": engine.outputDeviceName, "rate": engine.sampleRate, "source": source])
     }
@@ -183,7 +183,7 @@ final class PerfRecorder {
             cpu: (cpu - lastCPU) / interval, callbackPeak: callback.peak, callbackPeakCPU: callback.peakCPU,
             callbackBudget: Double(callback.frames) / engine.sampleRate, lateCallbacks: callback.late,
             overloads: callback.overloads, gpuApps: gpuApps, latency: stats.latency,
-            underruns: stats.underruns, mode: engine.isNative ? SeparationModel.appleAudioMix.rawValue : mode.rawValue,
+            underruns: stats.underruns, mode: engine.isNative ? engine.separationModel.rawValue : mode.rawValue,
             playing: stats.playing)
         lastCPU = cpu
         samples.append(sample)

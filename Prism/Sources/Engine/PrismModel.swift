@@ -87,15 +87,26 @@ enum LatencyMode: String, CaseIterable, Identifiable {
 }
 
 nonisolated enum SeparationModel: String, CaseIterable, Identifiable {
-    case roformer, appleAudioMix
+    case roformer, appleAudioMix, appleSoundIsolation
     var id: Self { self }
 
     var title: String {
         switch self {
         case .roformer: "BS-RoFormer SW"
         case .appleAudioMix: "Apple Audio Mix (Experimental)"
+        case .appleSoundIsolation: "Apple Sound Isolation"
         }
     }
+
+    var shortTitle: String {
+        switch self {
+        case .roformer: "BS-RoFormer SW"
+        case .appleAudioMix: "Audio Mix"
+        case .appleSoundIsolation: "Sound Isolation"
+        }
+    }
+
+    var isNative: Bool { self != .roformer }
 }
 
 @Observable
@@ -139,14 +150,14 @@ final class PrismModel {
     }
     var bypass = false { didSet { applyGains() } }
     private(set) var separationModel = SeparationModel.roformer
-    private var nativeAvailable = false
+    private var availableNativeModels: Set<SeparationModel> = []
     private var preparationTask: Task<Void, Never>?
 
     var availableModels: [SeparationModel] {
-        nativeAvailable ? SeparationModel.allCases : [.roformer]
+        SeparationModel.allCases.filter { !$0.isNative || availableNativeModels.contains($0) }
     }
 
-    var usesNativeModel: Bool { separationModel == .appleAudioMix }
+    var usesNativeModel: Bool { separationModel.isNative }
 
     private var stemCatalogue: [Stem] { usesNativeModel ? Stem.nativeCatalogue : Stem.catalogue }
 
@@ -191,32 +202,48 @@ final class PrismModel {
         nowPlaying.refresh()
         refreshSources()
 
-        if NativeAudioMix.hasSystemAssets {
-            if UserDefaults.standard.string(forKey: "separationModel") == SeparationModel.appleAudioMix.rawValue {
-                separationModel = .appleAudioMix
+        if let saved = UserDefaults.standard.string(forKey: "separationModel"),
+           let model = SeparationModel(rawValue: saved), model.isNative {
+            let canProbe = switch model {
+            case .appleAudioMix: NativeAudioMix.hasSystemAssets
+            case .appleSoundIsolation: NativeSoundIsolation.isComponentAvailable
+            case .roformer: false
+            }
+            if canProbe {
+                separationModel = model
                 stems = stemCatalogue
             }
-            Task { [weak self] in
-                do {
-                    _ = try await NativeAudioMix.prepare()
-                    guard let self else { return }
-                    nativeAvailable = true
-                    if usesNativeModel, status == .loading { rebuild() }
-                } catch {
-                    guard let self, usesNativeModel else { return }
-                    let wasOn = isOn
-                    turnOff()
-                    separationModel = .roformer
-                    stems = stemCatalogue
-                    UserDefaults.standard.set(separationModel.rawValue, forKey: "separationModel")
-                    if wasOn { status = .failed(error.localizedDescription) }
-                }
+        }
+
+        if NativeAudioMix.hasSystemAssets {
+            probeNativeModel(.appleAudioMix) { _ = try await NativeAudioMix.prepare() }
+        }
+        if NativeSoundIsolation.isComponentAvailable {
+            probeNativeModel(.appleSoundIsolation) { _ = try await NativeSoundIsolation.prepare() }
+        }
+    }
+
+    private func probeNativeModel(_ model: SeparationModel, prepare: @escaping @Sendable () async throws -> Void) {
+        Task { [weak self] in
+            do {
+                try await prepare()
+                guard let self else { return }
+                availableNativeModels.insert(model)
+                if separationModel == model, status == .loading { rebuild() }
+            } catch {
+                guard let self, separationModel == model else { return }
+                let wasOn = isOn
+                turnOff()
+                separationModel = .roformer
+                stems = stemCatalogue
+                UserDefaults.standard.set(separationModel.rawValue, forKey: "separationModel")
+                if wasOn { status = .failed(error.localizedDescription) }
             }
         }
     }
 
     func selectModel(_ model: SeparationModel) {
-        guard model != separationModel, model == .roformer || nativeAvailable else { return }
+        guard model != separationModel, !model.isNative || availableNativeModels.contains(model) else { return }
         let resume = isOn && !isFailed
         let preset = activePreset
         if isOn { turnOff() }
@@ -513,7 +540,7 @@ final class PrismModel {
     }
 
     private func rebuild() {
-        guard isOn, usesNativeModel ? nativeAvailable && !isFailed : separator != nil else { return }
+        guard isOn, usesNativeModel ? availableNativeModels.contains(separationModel) && !isFailed : separator != nil else { return }
         preparationTask?.cancel()
         preparationTask = nil
         perf.end()
@@ -529,12 +556,17 @@ final class PrismModel {
             return
         }
         if usesNativeModel {
+            let targetModel = separationModel
             status = .loading
             preparationTask = Task {
                 do {
-                    let prepared = try await NativeAudioMix.prepare()
+                    let prepared: any NativeSeparator = switch targetModel {
+                    case .appleAudioMix: try await NativeAudioMix.prepare()
+                    case .appleSoundIsolation: try await NativeSoundIsolation.prepare()
+                    case .roformer: preconditionFailure("Expected a native separation model")
+                    }
                     guard !Task.isCancelled else { return }
-                    startEngine(backend: .appleAudioMix(prepared), processes: processes)
+                    startEngine(backend: .native(prepared), processes: processes)
                 } catch {
                     guard !Task.isCancelled else { return }
                     status = .failed(error.localizedDescription)

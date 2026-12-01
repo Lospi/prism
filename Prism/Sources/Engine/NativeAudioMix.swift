@@ -1,12 +1,50 @@
 import Foundation
 
+/// A streaming native macOS separator that runs on one LiveEngine worker thread.
+nonisolated protocol NativeSeparator: AnyObject, Sendable {
+    var model: SeparationModel { get }
+    var sampleRate: Double { get }
+    var blockSize: Int { get }
+    var stemNames: [String] { get }
+    var latencyFrames: Int { get }
+    func reset() throws
+    /// Vocals L/R, backing L/R, and the matching dry L/R used by the Original preset.
+    func process(left: ArraySlice<Float>, right: ArraySlice<Float>) throws -> [[Float]]
+}
+
+nonisolated struct StereoDelay {
+    private var samples: [SIMD2<Float>]
+    private var index = 0
+
+    init(frames: Int) { samples = [SIMD2<Float>](repeating: .zero, count: frames) }
+
+    mutating func push(_ sample: SIMD2<Float>) -> SIMD2<Float> {
+        guard !samples.isEmpty else { return sample }
+        let delayed = samples[index]
+        samples[index] = sample
+        index += 1
+        if index == samples.count { index = 0 }
+        return delayed
+    }
+
+    mutating func reset() {
+        for i in samples.indices { samples[i] = .zero }
+        index = 0
+    }
+}
+
 /// A prepared single-stage Audio Mix (`D_FOA`) separator. Travels to one LiveEngine worker,
 /// which alone renders and resets the graph.
-nonisolated final class NativeAudioMix: @unchecked Sendable {
+nonisolated final class NativeAudioMix: NativeSeparator, @unchecked Sendable {
     static let sampleRate = NativeAudioGraph.sampleRate
     static let blockSize = NativeAudioGraph.blockSize
     static let stemNames = ["vocals", "backing"]
     static var hasSystemAssets: Bool { NativeAudioGraph.hasSystemAssets }
+
+    var model: SeparationModel { .appleAudioMix }
+    var sampleRate: Double { Self.sampleRate }
+    var blockSize: Int { Self.blockSize }
+    var stemNames: [String] { Self.stemNames }
 
     private let directory: URL
     private var dialogue: NativeAudioGraph
@@ -74,26 +112,5 @@ nonisolated final class NativeAudioMix: @unchecked Sendable {
             stems[5].append(original.y)
         }
         return stems
-    }
-
-    private struct StereoDelay {
-        private var samples: [SIMD2<Float>]
-        private var index = 0
-
-        init(frames: Int) { samples = [SIMD2<Float>](repeating: .zero, count: frames) }
-
-        mutating func push(_ sample: SIMD2<Float>) -> SIMD2<Float> {
-            guard !samples.isEmpty else { return sample }
-            let delayed = samples[index]
-            samples[index] = sample
-            index += 1
-            if index == samples.count { index = 0 }
-            return delayed
-        }
-
-        mutating func reset() {
-            for i in samples.indices { samples[i] = .zero }
-            index = 0
-        }
     }
 }
