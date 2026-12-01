@@ -16,8 +16,9 @@ struct PerfAnalysis {
 
     let chunkCount: Int
     let step: Double
-    /// Chunk wall time percentiles, seconds.
+    /// Wall time percentiles, seconds. Older aggregated logs only have window averages.
     let p50: Double, p95: Double, worst: Double, best: Double
+    let usesWindowAverages: Bool
     /// Mean share of a chunk spent in each stage.
     let stages: [(name: String, seconds: Double)]
     let minHeadroom: Double
@@ -41,21 +42,48 @@ struct PerfAnalysis {
     let lateCallbacks: Int
     let overloads: Int
 
-    init?(chunks: [PerfRecorder.Chunk], samples: [PerfRecorder.SystemSample], events: [PerfRecorder.Event]) {
+    init?(chunks: [PerfRecorder.Chunk], samples: [PerfRecorder.SystemSample], events: [PerfRecorder.Event],
+          legacyNative: Bool = false) {
         let chunks = chunks.filter { $0.total > 0 }
         guard !chunks.isEmpty else { return nil }
-        chunkCount = chunks.count
+        chunkCount = chunks.reduce(0) { $0 + ($1.sampleCount ?? 1) }
         step = chunks.last!.step
-        let totals = chunks.map(\.total).sorted()
-        func percentile(_ p: Double) -> Double { totals[min(totals.count - 1, Int(Double(totals.count - 1) * p))] }
-        p50 = percentile(0.5)
+        usesWindowAverages = chunks.contains { chunk in
+            let count = chunk.sampleCount ?? 1
+            return count > 1 && chunk.blockTimesMicros?.count != count
+        }
+        var totals: [Double] = []
+        if usesWindowAverages {
+            totals = chunks.map(\.total)
+        } else {
+            totals.reserveCapacity(chunks.count)
+            for chunk in chunks {
+                if let micros = chunk.blockTimesMicros, micros.count == chunk.sampleCount, micros.count > 1 {
+                    totals.append(contentsOf: micros.lazy.map { Double($0) / 1_000_000 })
+                } else {
+                    totals.append(chunk.total)
+                }
+            }
+        }
+        totals.sort()
+        func percentile(_ p: Double) -> Double {
+            totals[Int((Double(totals.count) * p).rounded(.up)) - 1]
+        }
+        p50 = (totals[(totals.count - 1) / 2] + totals[totals.count / 2]) / 2
         p95 = percentile(0.95)
-        worst = totals.last!
+        worst = chunks.map { $0.peakTotal ?? $0.total }.max() ?? totals.last!
         best = percentile(0.05)
         func mean(_ key: KeyPath<PerfRecorder.Chunk, Double>) -> Double { chunks.map { $0[keyPath: key] }.reduce(0, +) / Double(chunks.count) }
-        stages = [("GPU", mean(\.gpu)), ("Graph build", mean(\.graph)),
-                  ("Resampling", mean(\.resampleIn) + mean(\.resampleOut)),
-                  ("Copies & crossfade", mean(\.prepare) + mean(\.readback) + mean(\.assemble))]
+        let nativeMean = chunks.reduce(0) { sum, chunk in
+            sum + (chunk.native ?? (legacyNative ? chunk.graph : 0))
+        } / Double(chunks.count)
+        if nativeMean > 0 {
+            stages = [("Native model", nativeMean), ("Resampling", mean(\.resampleIn) + mean(\.resampleOut))]
+        } else {
+            stages = [("GPU", mean(\.gpu)), ("Graph build", mean(\.graph)),
+                      ("Resampling", mean(\.resampleIn) + mean(\.resampleOut)),
+                      ("Copies & crossfade", mean(\.prepare) + mean(\.readback) + mean(\.assemble))]
+        }
         // The first chunk after a start or skip lands in an empty buffer by design.
         let steady = chunks.enumerated().filter { index, chunk in index > 0 && chunk.afterRestart != true }.map(\.element)
         minHeadroom = steady.map(\.headroom).min() ?? 0
@@ -69,7 +97,7 @@ struct PerfAnalysis {
 
         // Pair each chunk with the GPU load from everyone else around it.
         var quiet: [Double] = [], busy: [Double] = []
-        for chunk in chunks {
+        for chunk in chunks where chunk.gpu > 0 {
             guard let sample = samples.min(by: { abs($0.time.timeIntervalSince(chunk.time)) < abs($1.time.timeIntervalSince(chunk.time)) }),
                   abs(sample.time.timeIntervalSince(chunk.time)) < 1.5, let device = sample.gpuDevice else { continue }
             if device - sample.gpuPrism > 0.3 { busy.append(chunk.gpu) } else { quiet.append(chunk.gpu) }
@@ -101,16 +129,22 @@ struct PerfAnalysis {
         let total = s.stages.map(\.seconds).reduce(0, +)
         let share = { (name: String) in (s.stages.first { $0.name == name }?.seconds ?? 0) / max(total, 1e-9) }
 
-        if s.underruns > 0 || s.lateChunks > 0 {
-            out.append(.init(severity: .warning, title: "\(max(s.underruns, s.lateChunks)) dropout\(max(s.underruns, s.lateChunks) == 1 ? "" : "s")",
-                             detail: "The slowest chunk took \(ms(s.worst)) against a \(ms(s.step)) step. Each dropout makes Prism buffer more, so they get rarer, at the cost of delay."))
+        if s.underruns > 0 {
+            out.append(.init(severity: .warning, title: "\(s.underruns) dropout\(s.underruns == 1 ? "" : "s")",
+                             detail: "The slowest chunk took \(ms(s.worst)) against a \(ms(s.step)) step. After an underrun Prism adds headroom at the cost of delay."))
+        } else if s.lateChunks > 0 {
+            out.append(.init(severity: .note, title: "Low playback headroom",
+                             detail: "Audio queued for playback fell below 10 ms. No underruns were recorded."))
         } else {
             out.append(.init(severity: .good, title: "No dropouts",
                              detail: "Closest call: \(String(format: "%.2f", s.minHeadroom)) s of audio still buffered when a chunk landed."))
         }
 
         let load = s.p50 / s.step
-        if s.p95 > s.step * 0.8 {
+        if s.usesWindowAverages {
+            out.append(.init(severity: .note, title: "Individual block timings unavailable",
+                             detail: "This log stores window averages, which can conceal slow blocks."))
+        } else if s.p95 > s.step * 0.8 {
             out.append(.init(severity: .warning, title: "Running at the limit",
                              detail: "Slow chunks (\(ms(s.p95)), 95th percentile) use most of the \(ms(s.step)) step. A mode with a longer step would have more slack."))
         } else {
@@ -137,7 +171,7 @@ struct PerfAnalysis {
             out.append(.init(severity: .note, title: "\(Int(cpuSide * 100))% outside the model",
                              detail: "Resampling and copying are a noticeable slice; running the output at 44.1 kHz or vectorising the copies would trim it."))
         }
-        if s.p95 > s.p50 * 1.6 {
+        if !s.usesWindowAverages && s.p95 > s.p50 * 1.6 {
             out.append(.init(severity: .note, title: "Uneven chunk times",
                              detail: "Slow chunks take \(String(format: "%.1f", s.p95 / s.p50))× as long as typical ones. Prism has to buffer for the slow ones, so steadier chunks would mean less delay."))
         }
