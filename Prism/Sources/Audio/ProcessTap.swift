@@ -19,6 +19,18 @@ nonisolated final class ProcessTap: @unchecked Sendable {
     typealias Render = (_ input: UnsafePointer<Float>?, _ inputStride: Int, _ output: UnsafeMutablePointer<AudioBufferList>,
                         _ frames: Int) -> Void
 
+    enum CaptureError: LocalizedError {
+        case permissionDenied
+
+        var errorDescription: String? { "Core Audio denied access to the system audio tap." }
+    }
+
+    /// Only a permissions status from a capture operation establishes a denial.
+    static func checkCapture(_ status: OSStatus, _ operation: String) throws {
+        if status == kAudioDevicePermissionsError { throw CaptureError.permissionDenied }
+        try check(status, operation)
+    }
+
     let sampleRate: Double
     let outputDeviceName: String
     /// The output device the aggregate is clocked by.
@@ -67,7 +79,7 @@ nonisolated final class ProcessTap: @unchecked Sendable {
         description.uuid = UUID()
         description.isPrivate = true
         description.muteBehavior = .mutedWhenTapped
-        try check(AudioHardwareCreateProcessTap(description, &tapID), "Creating the audio tap")
+        try Self.checkCapture(AudioHardwareCreateProcessTap(description, &tapID), "Creating the audio tap")
 
         var format = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
@@ -134,7 +146,7 @@ nonisolated final class ProcessTap: @unchecked Sendable {
             render(source, stride, outputData, frames)
         }
         try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil, block), "Creating the IO callback")
-        try check(AudioDeviceStart(aggregateID, procID), "Starting audio")
+        try Self.checkCapture(AudioDeviceStart(aggregateID, procID), "Starting audio")
     }
 
     func stop() {

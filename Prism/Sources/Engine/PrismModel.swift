@@ -163,6 +163,7 @@ final class PrismModel {
         case waiting(String)
         case live
         case failed(String)
+        case capturePermissionDenied
     }
 
     private(set) var status = Status.off {
@@ -209,7 +210,7 @@ final class PrismModel {
         }
     }
     private(set) var stats: LiveEngine.Stats?
-    private(set) var permissionProblem = false
+    private(set) var noAudioInput = false
     let nowPlaying = NowPlaying()
     let perf = PerfRecorder()
 
@@ -231,7 +232,12 @@ final class PrismModel {
     private var rebuildTask: Task<Void, Never>?
 
     var isOn: Bool { status != .off }
-    var isFailed: Bool { if case .failed = status { true } else { false } }
+    var isFailed: Bool {
+        switch status {
+        case .failed, .capturePermissionDenied: true
+        default: false
+        }
+    }
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: "source"),
@@ -588,7 +594,7 @@ final class PrismModel {
         statsTimer = nil
         stats = nil
         tappedProcesses = []
-        permissionProblem = false
+        noAudioInput = false
         silentSince = nil
         status = .off
         UserDefaults.standard.set(false, forKey: "on")
@@ -652,7 +658,7 @@ final class PrismModel {
         engine?.stop()
         engine = nil
         rateListener = nil
-        permissionProblem = false
+        noAudioInput = false
         silentSince = nil
         let processes = ProcessTap.processes(for: source.target)
         tappedProcesses = processes
@@ -698,7 +704,8 @@ final class PrismModel {
         } catch {
             engine = nil
             settingUp = false
-            status = .failed(error.localizedDescription)
+            status = (error as? ProcessTap.CaptureError) == .permissionDenied
+                ? .capturePermissionDenied : .failed(error.localizedDescription)
         }
     }
 
@@ -732,13 +739,15 @@ final class PrismModel {
             }
             stats = latest
         }
-        // The player says it's playing but the tap hears nothing: almost always the audio-capture permission.
+        // A silent tap while the player is active warrants a no-audio notice.
         if nowPlaying.supportsTransport, nowPlaying.isPlaying, !latest.receivingAudio {
-            silentSince = silentSince ?? Date()
-            permissionProblem = Date().timeIntervalSince(silentSince!) > 4
+            let now = Date()
+            let firstSilentSample = silentSince ?? now
+            silentSince = firstSilentSample
+            noAudioInput = now.timeIntervalSince(firstSilentSample) > 4
         } else {
             silentSince = nil
-            permissionProblem = false
+            noAudioInput = false
         }
     }
 
