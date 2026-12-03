@@ -3,7 +3,7 @@ import AVFoundation
 import Foundation
 import StemSeparation
 
-/// `Prism --live-test <audio> [--offset s] [--seconds s] [--model roformer|appleAudioMix|appleSoundIsolation] [--mode balanced] [--out dir]`
+/// `Prism --live-test <audio> [--offset s] [--seconds s] [--model roformer|inst-hq3|appleAudioMix|appleSoundIsolation] [--mode balanced] [--out dir]`
 ///
 /// The whole live path without a sound: plays an excerpt with `afplay`, taps that process (which
 /// mutes it), runs the real engine with the speakers silenced, records what would have played
@@ -19,7 +19,7 @@ enum LiveTest {
         let seconds = value("--seconds").flatMap(Double.init) ?? 30
         let mode = value("--mode").flatMap(LatencyMode.init(rawValue:)) ?? .balanced
         guard let model = SeparationModel(rawValue: value("--model") ?? "roformer") else {
-            print("Unknown separation model. Use roformer, appleAudioMix, or appleSoundIsolation.")
+            print("Unknown separation model. Use roformer, inst-hq3, appleAudioMix, or appleSoundIsolation.")
             return 1
         }
         let out = URL(fileURLWithPath: value("--out") ?? NSTemporaryDirectory())
@@ -35,17 +35,28 @@ enum LiveTest {
 
             let backend: LiveEngine.Backend
             switch model {
-            case .roformer:
-                print("Loading \(model.title) (\(mode.title): \(mode.plan))")
-                let separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
-                let plan = mode.plan
+            case .roformer, .instHQ3:
+                let plan = model == .instHQ3 ? SeparationModel.hq3Plan : mode.plan
+                print("Loading \(model.title) (\(plan))")
+                let separator: any StreamingChunkModel
+                if model == .instHQ3 {
+                    let weights = value("--hq3-weights").map { URL(fileURLWithPath: $0) } ?? ModelLocation.hq3
+                    try ModelLocation.validateHQ3(at: weights)
+                    separator = try InstHQ3ChunkSeparator(weights: weights)
+                } else {
+                    separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
+                }
                 let warm = [Float](repeating: 1e-4, count: plan.context)
                 let end = plan.context - plan.lookahead
                 warm.withUnsafeBufferPointer {
                     _ = separator.separate(left: $0.baseAddress!, right: $0.baseAddress!, count: plan.context,
                                            output: (end - plan.step - plan.crossfade)..<end)
                 }
-                backend = .roformer(separator, plan)
+                guard separator.failures == 0 else {
+                    print("Model warm-up failed.")
+                    return 1
+                }
+                backend = .streaming(separator, plan, model: model)
             case .appleAudioMix, .appleSoundIsolation:
                 print("Loading \(model.title)")
                 guard let separator = try model.makeNativeSeparator() else { return 1 }
@@ -56,6 +67,7 @@ enum LiveTest {
             player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
             player.arguments = [clip.path]
             try player.run()
+            defer { if player.isRunning { player.terminate() } }
             var processes: [AudioObjectID] = []
             for _ in 0..<60 where processes.isEmpty {
                 usleep(25_000)
@@ -109,15 +121,17 @@ enum LiveTest {
             if tap.sampleRate != 44_100, let resampler = StreamResampler(from: tap.sampleRate, to: 44_100, channels: 2) {
                 output = resampler.process(recorded)
             }
-            let variant = model.isNative ? model.rawValue : mode.rawValue
+            let variant = model == .roformer ? mode.rawValue : model.rawValue
             let outputURL = out.appendingPathComponent("live-\(variant)-\(preset).wav")
             try writeWAV(output, rate: 44_100, to: outputURL)
-            if model.isNative, preset == "instrumental" {
+            let backingPath = value("--reference-backing")
+            if preset == "instrumental", model.isNative || (model == .instHQ3 && backingPath == nil) {
                 guard maxLatency > 0, output.contains(where: { channel in channel.contains { abs($0) > 1e-6 } }) else {
-                    print("The native model did not produce audible output.")
+                    print("The model did not produce audible output.")
                     return 1
                 }
-                print("Native backing-track capture: \(outputURL.path)")
+                let captureLabel = model.isNative ? "Native backing-track capture" : "Inst HQ3 backing-track capture"
+                print("\(captureLabel): \(outputURL.path)")
                 return 0
             }
 
@@ -126,7 +140,16 @@ enum LiveTest {
             if preset == "instrumental" {
                 instrumental = [[Float](repeating: 0, count: length), [Float](repeating: 0, count: length)]
             }
-            let reference = preset == "instrumental" ? try StemSplitter(weights: ModelLocation.sw).separate(left: audio.left, right: audio.right) : []
+            if preset == "instrumental", let backingPath {
+                let backing = try AudioDecoding.read(URL(fileURLWithPath: backingPath), offset: offset, seconds: seconds)
+                guard backing.left.count == length, backing.right.count == length else {
+                    print("Reference backing and mix must have the same length.")
+                    return 1
+                }
+                instrumental = [backing.left, backing.right]
+            }
+            let needsOfflineReference = preset == "instrumental" && backingPath == nil
+            let reference = needsOfflineReference ? try StemSplitter(weights: ModelLocation.sw).separate(left: audio.left, right: audio.right) : []
             for stem in reference where stem.name != "vocals" {
                 vDSP_vadd(instrumental[0], 1, stem.left, 1, &instrumental[0], 1, vDSP_Length(length))
                 vDSP_vadd(instrumental[1], 1, stem.right, 1, &instrumental[1], 1, vDSP_Length(length))

@@ -17,19 +17,19 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     var slotCount: Int { stemNames.count + 1 }
 
     enum Backend: Sendable {
-        case roformer(ChunkSeparator, StreamingPlan)
+        case streaming(any StreamingChunkModel, StreamingPlan, model: SeparationModel)
         case native(any NativeSeparator)
 
         var model: SeparationModel {
             switch self {
-            case .roformer: .roformer
+            case .streaming(_, _, let model): model
             case .native(let separator): separator.model
             }
         }
 
         var stemNames: [String] {
             switch self {
-            case .roformer(let separator, _): separator.config.instruments
+            case .streaming(let separator, _, _): separator.stemNames
             case .native(let separator): separator.stemNames
             }
         }
@@ -38,7 +38,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
 
         var plan: StreamingPlan {
             switch self {
-            case .roformer(_, let plan): return plan
+            case .streaming(_, let plan, _): return plan
             case .native(let separator):
                 let step = Double(separator.blockSize) / separator.sampleRate
                 let lookahead = Double(separator.latencyFrames) / separator.sampleRate
@@ -49,14 +49,14 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         /// Exact step duration in seconds (without quantizing native 48 kHz blocks through 44.1 kHz).
         var stepSeconds: Double {
             switch self {
-            case .roformer(_, let plan): Double(plan.step) / StreamingSeparator.sampleRate
+            case .streaming(_, let plan, _): Double(plan.step) / StreamingSeparator.sampleRate
             case .native(let separator): Double(separator.blockSize) / separator.sampleRate
             }
         }
 
         var cumulativeGPUSeconds: Double {
             switch self {
-            case .roformer(let separator, _): separator.cumulativeGPUSeconds
+            case .streaming(let separator, _, _): separator.cumulativeGPUSeconds
             case .native: 0
             }
         }
@@ -196,7 +196,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             let engine = retained.takeRetainedValue()
             defer { engine.workerCompletion.leave() }
             switch engine.backend {
-            case .roformer(let separator, _): engine.work(separator: separator, plan: plan)
+            case .streaming(let separator, _, _): engine.work(separator: separator, plan: plan)
             case .native(let separator):
                 do {
                     try engine.work(native: separator)
@@ -315,7 +315,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
 
     // MARK: Worker
 
-    private func work(separator: ChunkSeparator, plan initial: StreamingPlan) {
+    private func work(separator: any StreamingChunkModel, plan initial: StreamingPlan) {
         var streaming = StreamingSeparator(separator: separator, plan: initial)
         let toModel = rate == StreamingSeparator.sampleRate ? nil
             : StreamResampler(from: rate, to: StreamingSeparator.sampleRate, channels: 2)

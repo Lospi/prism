@@ -348,7 +348,7 @@ private struct Footer: View {
             Menu {
                 if model.availableModels.count > 1 {
                     Picker("Separation Model", selection: Binding(
-                        get: { model.separationModel }, set: { model.selectModel($0) }
+                        get: { model.separationModel }, set: model.selectModel
                     )) {
                         ForEach(model.availableModels) { model in
                             Text(model.title).tag(model)
@@ -356,7 +356,7 @@ private struct Footer: View {
                     }
                     .pickerStyle(.inline)
                 }
-                if !model.usesNativeModel {
+                if model.separationModel.usesLatencyPresets {
                     Picker("Latency", selection: $model.mode) {
                         ForEach(LatencyMode.allCases) { mode in
                             Text("\(mode.title) — \(mode.detail)").tag(mode)
@@ -458,7 +458,7 @@ private struct StatusLabel: View {
         case .failed: return "Couldn't start"
         case .live:
             guard let stats = model.stats else { return "Listening" }
-            let label = model.usesNativeModel ? model.separationModel.shortTitle : model.mode.title
+            let label = model.separationModel.usesLatencyPresets ? model.mode.title : model.separationModel.shortTitle
             if model.nowPlaying.supportsTransport && !model.nowPlaying.isPlaying { return "Paused · \(label)" }
             if !stats.playing { return stats.receivingAudio ? "Separating…" : "Listening" }
             return String(format: "%.1f s behind · %@", stats.latency, label)

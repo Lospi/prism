@@ -197,7 +197,7 @@ final class PerfRecorder {
         let plan = engine.stats.plan
         let session = Session(
             time: Date(), machine: machine, os: ProcessInfo.processInfo.operatingSystemVersionString,
-            mode: engine.isNative ? engine.separationModel.rawValue : mode.rawValue,
+            mode: engine.separationModel.usesLatencyPresets ? mode.rawValue : engine.separationModel.rawValue,
             plan: plan.description, step: engine.stepSeconds, device: engine.outputDeviceName,
             rate: engine.sampleRate, source: source)
         writer.start(url: url, session: session)
@@ -296,7 +296,7 @@ final class PerfRecorder {
             cpu: (cpu - lastCPU) / interval, callbackPeak: callback.peak, callbackPeakCPU: callback.peakCPU,
             callbackBudget: Double(callback.frames) / engine.sampleRate, lateCallbacks: callback.late,
             overloads: callback.overloads, gpuApps: gpuApps, latency: stats.latency,
-            underruns: stats.underruns, mode: engine.isNative ? engine.separationModel.rawValue : mode.rawValue,
+            underruns: stats.underruns, mode: engine.separationModel.usesLatencyPresets ? mode.rawValue : engine.separationModel.rawValue,
             playing: stats.playing)
         lastCPU = cpu
         samples.append(sample)

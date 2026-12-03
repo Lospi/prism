@@ -25,7 +25,7 @@ struct Stem: Identifiable, Equatable {
         Stem(id: "other", title: "Other", symbol: "sparkles", color: Color(hex: 0x30B0C7)),
     ]
 
-    static let nativeCatalogue: [Stem] = [
+    static let twoStemCatalogue: [Stem] = [
         catalogue[0],
         Stem(id: "backing", title: "Backing Track", symbol: "music.note.list", color: Color(hex: 0x30B0C7)),
     ]
@@ -88,6 +88,7 @@ enum LatencyMode: String, CaseIterable, Identifiable {
 
 nonisolated enum SeparationModel: String, CaseIterable, Identifiable {
     case roformer, appleAudioMix, appleSoundIsolation
+    case instHQ3 = "inst-hq3"
     var id: Self { self }
 
     var title: String {
@@ -95,6 +96,7 @@ nonisolated enum SeparationModel: String, CaseIterable, Identifiable {
         case .roformer: "BS-RoFormer SW"
         case .appleAudioMix: "Apple Audio Mix (Experimental)"
         case .appleSoundIsolation: "Apple Sound Isolation"
+        case .instHQ3: "Inst HQ3 (Experimental)"
         }
     }
 
@@ -103,15 +105,18 @@ nonisolated enum SeparationModel: String, CaseIterable, Identifiable {
         case .roformer: "BS-RoFormer SW"
         case .appleAudioMix: "Audio Mix"
         case .appleSoundIsolation: "Sound Isolation"
+        case .instHQ3: "Inst HQ3"
         }
     }
 
-    var isNative: Bool { self != .roformer }
+    var isNative: Bool { self == .appleAudioMix || self == .appleSoundIsolation }
+    var usesLatencyPresets: Bool { self == .roformer }
+    static let hq3Plan = StreamingPlan.seconds(context: 1.46, step: 0.3, lookahead: 0.08, crossfade: 0.03)
 
     /// Cheap check that the system pieces a native model needs are present. False for RoFormer.
     var hasNativeAssets: Bool {
         switch self {
-        case .roformer: false
+        case .roformer, .instHQ3: false
         case .appleAudioMix: NativeAudioMix.hasSystemAssets
         case .appleSoundIsolation: NativeSoundIsolation.isComponentAvailable
         }
@@ -121,7 +126,7 @@ nonisolated enum SeparationModel: String, CaseIterable, Identifiable {
     @concurrent
     func prepareNativeSeparator() async throws -> (any NativeSeparator)? {
         switch self {
-        case .roformer: nil
+        case .roformer, .instHQ3: nil
         case .appleAudioMix: try await NativeAudioMix.prepare()
         case .appleSoundIsolation: try await NativeSoundIsolation.prepare()
         }
@@ -130,7 +135,7 @@ nonisolated enum SeparationModel: String, CaseIterable, Identifiable {
     /// Synchronous variant for the CLI live test; nil for RoFormer.
     func makeNativeSeparator() throws -> (any NativeSeparator)? {
         switch self {
-        case .roformer: nil
+        case .roformer, .instHQ3: nil
         case .appleAudioMix: try NativeAudioMix()
         case .appleSoundIsolation: try NativeSoundIsolation()
         }
@@ -144,7 +149,7 @@ final class PrismModel {
         enum Step: Equatable { case downloading, checking, preparing }
         var step = Step.downloading
         var received: Int64 = 0
-        var total = ModelLocation.downloadBytes
+        var total: Int64
         /// Smoothed estimate, once there's enough to go on.
         var secondsLeft: Double?
         var fraction: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
@@ -187,17 +192,17 @@ final class PrismModel {
 
     var usesNativeModel: Bool { separationModel.isNative }
 
-    private var stemCatalogue: [Stem] { usesNativeModel ? Stem.nativeCatalogue : Stem.catalogue }
+    private var stemCatalogue: [Stem] { separationModel == .roformer ? Stem.catalogue : Stem.twoStemCatalogue }
 
     var presets: [Preset] {
-        usesNativeModel ? Preset.allCases.filter { $0 != .rhythm } : Preset.allCases
+        separationModel == .roformer ? Preset.allCases : Preset.allCases.filter { $0 != .rhythm }
     }
     private(set) var source = AudioSource.spotify
     private(set) var sources: [AudioSource] = []
     var mode: LatencyMode = LatencyMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .balanced {
         didSet {
             UserDefaults.standard.set(mode.rawValue, forKey: "mode")
-            if !usesNativeModel, let engine {
+            if separationModel.usesLatencyPresets, let engine {
                 engine.setPlan(mode.plan)
                 perf.event("mode", "\(mode.title): \(mode.plan)")
             }
@@ -209,7 +214,12 @@ final class PrismModel {
     let perf = PerfRecorder()
 
     private(set) var engine: LiveEngine?
-    private var separator: ChunkSeparator?
+    private var prepared: (model: SeparationModel, separator: any StreamingChunkModel)?
+    private var separator: (any StreamingChunkModel)? {
+        guard prepared?.model == separationModel else { return nil }
+        return prepared?.separator
+    }
+    private var streamingPlan: StreamingPlan { separationModel == .instHQ3 ? SeparationModel.hq3Plan : mode.plan }
     private var tappedProcesses: [AudioObjectID] = []
     private var listeners: [AudioListener] = []
     private var statsTimer: Timer?
@@ -234,7 +244,8 @@ final class PrismModel {
         refreshSources()
 
         if let saved = UserDefaults.standard.string(forKey: "separationModel"),
-           let model = SeparationModel(rawValue: saved), model.isNative, model.hasNativeAssets {
+           let model = SeparationModel(rawValue: saved),
+           model.hasNativeAssets || model == .instHQ3 {
             separationModel = model
             stems = stemCatalogue
         }
@@ -264,16 +275,21 @@ final class PrismModel {
     }
 
     func selectModel(_ model: SeparationModel) {
-        guard model != separationModel, !model.isNative || availableNativeModels.contains(model) else { return }
-        let resume = isOn && !isFailed
+        guard model != separationModel, availableModels.contains(model) else { return }
+        let resume = isOn && !isFailed && (!installing || startPlaybackAfterDownload)
         let preset = activePreset
         if isOn { turnOff() }
         separationModel = model
+        if !model.isNative, prepared?.model != model { prepared = nil }
         UserDefaults.standard.set(model.rawValue, forKey: "separationModel")
         stems = stemCatalogue
         bypass = false
         if let preset, presets.contains(preset) { apply(preset) }
-        if resume { turnOn() }
+        if resume {
+            turnOn()
+        } else if model == .instHQ3 && !ModelLocation.hasHQ3Weights {
+            download(startPlayback: false)
+        }
     }
 
     // MARK: Presets
@@ -391,14 +407,29 @@ final class PrismModel {
             status = .loading
             startListening()
             rebuild()
-        } else if ModelLocation.isInstalled {
+        } else if separationModel == .instHQ3 ? ModelLocation.hasHQ3Weights : ModelLocation.isInstalled {
             load()
         } else {
             download()
         }
     }
 
+    var modelDownloadBytes: Int64 {
+        separationModel == .instHQ3 ? ModelLocation.hq3Bytes : ModelLocation.downloadBytes
+    }
+
     private var downloadTask: Task<Void, Never>?
+    private var startPlaybackAfterDownload = true
+
+    func retryDownload() {
+        let startPlayback = startPlaybackAfterDownload
+        turnOff()
+        if startPlayback {
+            turnOn()
+        } else {
+            download(startPlayback: false)
+        }
+    }
     /// True from a first-run download until Prism is up, so the panel shows its setup page throughout.
     private(set) var settingUp = false
     var showsSetup: Bool {
@@ -415,10 +446,12 @@ final class PrismModel {
     /// Counts download attempts, so one that was cancelled can't act on the next one's behalf.
     private var downloadGeneration = 0
 
-    /// First run: fetch the stem model, then carry on starting up.
-    private func download() {
+    /// Fetch the selected model, and resume playback if Prism was enabled.
+    private func download(startPlayback: Bool = true) {
+        let model = separationModel
+        startPlaybackAfterDownload = startPlayback
         settingUp = true
-        status = .installing(Install())
+        status = .installing(Install(total: modelDownloadBytes))
         lastSample = nil
         bytesPerSecond = nil
         downloadStart = Date()
@@ -426,14 +459,25 @@ final class PrismModel {
         let generation = downloadGeneration
         downloadTask = Task {
             do {
-                try await ModelLocation.install { step in
+                let report: @Sendable (ModelLocation.Step) -> Void = { step in
                     Task { @MainActor in
                         guard generation == self.downloadGeneration else { return }
                         self.record(step)
                     }
                 }
+                if model == .instHQ3 {
+                    try await ModelLocation.installHQ3(report: report)
+                } else {
+                    try await ModelLocation.install(report: report)
+                }
                 guard generation == downloadGeneration, installing, !Task.isCancelled else { return }
-                load()
+                downloadTask = nil
+                if startPlayback {
+                    load()
+                } else {
+                    settingUp = false
+                    status = .off
+                }
             } catch {
                 guard generation == downloadGeneration, installing, !Task.isCancelled else { return }   // cancelled or retried
                 status = .failed(error.localizedDescription)
@@ -479,19 +523,23 @@ final class PrismModel {
 
     private func load() {
         status = .loading
-        let plan = mode.plan
+        let plan = streamingPlan
+        let model = separationModel
         preparationTask?.cancel()
         preparationTask = Task {
             do {
-                let prepared = try await Self.prepareRoformer(plan: plan)
+                let modelSeparator = try await Self.prepareStreamingModel(model, plan: plan)
                 guard !Task.isCancelled else { return }
-                separator = prepared
+                prepared = (model, modelSeparator)
                 startListening()
                 rebuild()
+            } catch ModelLocation.InstallError.corruptHQ3 {
+                guard !Task.isCancelled else { return }
+                download()
             } catch {
                 guard !Task.isCancelled else { return }
                 // A damaged copy would fail the same way every time; remove it so a retry downloads it again.
-                let damaged = ModelLocation.isDamaged
+                let damaged = model == .roformer && ModelLocation.isDamaged
                 if damaged { try? FileManager.default.removeItem(at: ModelLocation.sw) }
                 settingUp = false
                 status = .failed(damaged ? "Prism's model file was damaged, so it has been removed. Turn Prism on to download it again."
@@ -501,9 +549,16 @@ final class PrismModel {
     }
 
     @concurrent
-    private static func prepareRoformer(plan: StreamingPlan) async throws -> ChunkSeparator {
+    private static func prepareStreamingModel(_ model: SeparationModel, plan: StreamingPlan) async throws -> any StreamingChunkModel {
         try Task.checkCancellation()
-        let separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
+        let separator: any StreamingChunkModel
+        if model == .instHQ3 {
+            try ModelLocation.validateHQ3(at: ModelLocation.hq3)
+            try Task.checkCancellation()
+            separator = try InstHQ3ChunkSeparator(weights: ModelLocation.hq3)
+        } else {
+            separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
+        }
         // Leave room to reuse a chunk of GPU buffers while returning unused memory to the system.
         Memory.cacheLimit = 1_600_000_000
         let silence = [Float](repeating: 1e-4, count: plan.context)
@@ -619,7 +674,7 @@ final class PrismModel {
                 }
             }
         } else if let separator {
-            startEngine(backend: .roformer(separator, mode.plan), processes: processes)
+            startEngine(backend: .streaming(separator, streamingPlan, model: separationModel), processes: processes)
         }
     }
 
