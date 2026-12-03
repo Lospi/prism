@@ -25,7 +25,7 @@ struct SetupView: View {
                 HStack(spacing: 10) {
                     Button("Cancel") { model.turnOff() }
                         .buttonStyle(.bordered)
-                    Button("Try Again") { model.turnOn() }
+                    Button("Try Again") { model.retryDownload() }
                         .buttonStyle(.borderedProminent)
                         .tint(Palette.accent)
                 }
@@ -81,13 +81,13 @@ struct SetupView: View {
 
     private var message: String {
         if case .failed(let error) = model.status { return error }
-        let size = ByteCountFormatter.string(fromByteCount: ModelLocation.downloadBytes, countStyle: .file)
-        return "Prism needs a one-time \(size) download to split music on your Mac."
+        let size = ByteCountFormatter.string(fromByteCount: model.modelDownloadBytes, countStyle: .file)
+        return "Prism needs a one-time \(size) download for \(model.separationModel.shortTitle)."
     }
 
     private var amount: String {
         let size = { (bytes: Int64) in ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
-        guard let install, install.step == .downloading else { return "\(size(ModelLocation.downloadBytes)) downloaded" }
+        guard let install, install.step == .downloading else { return "\(size(model.modelDownloadBytes)) downloaded" }
         return "\(size(install.received)) of \(size(install.total))"
     }
 

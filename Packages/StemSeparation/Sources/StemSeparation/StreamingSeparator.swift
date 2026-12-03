@@ -26,8 +26,18 @@ public enum ComputePrecision: String, Sendable, CaseIterable {
     }
 }
 
+/// Separates a window of 44.1 kHz stereo into planar stereo stems for the streaming engine.
+public protocol StreamingChunkModel: Sendable {
+    var stemNames: [String] { get }
+    var lastTiming: ChunkSeparator.Timing { get }
+    var cumulativeGPUSeconds: Double { get }
+    var failures: Int { get }
+    func separate(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int, output: Range<Int>?) -> [Float]
+    func releaseCache()
+}
+
 /// Runs BS-Roformer on one stretch of 44.1 kHz stereo at a time, for callers that schedule their own chunks.
-public final class ChunkSeparator: @unchecked Sendable {
+public final class ChunkSeparator: StreamingChunkModel, @unchecked Sendable {
     public let config: BSRoformerConfig
     private let model: BSRoformer
 
@@ -40,6 +50,7 @@ public final class ChunkSeparator: @unchecked Sendable {
     }
 
     public var stemCount: Int { config.instruments.count }
+    public var stemNames: [String] { config.instruments }
 
     /// Where the last `separate` call spent its time, in seconds.
     public struct Timing: Sendable {
@@ -179,7 +190,7 @@ public struct StreamingPlan: Sendable, Hashable, CustomStringConvertible {
 public final class StreamingSeparator: @unchecked Sendable {
     public static let sampleRate = 44_100.0
 
-    public let separator: ChunkSeparator
+    public let separator: any StreamingChunkModel
     public private(set) var plan: StreamingPlan
 
     /// Input history. `history[0]` is absolute sample `origin`.
@@ -193,7 +204,7 @@ public final class StreamingSeparator: @unchecked Sendable {
     private let fadeIn: [Float]
     private let fadeOut: [Float]
 
-    public init(separator: ChunkSeparator, plan: StreamingPlan) {
+    public init(separator: any StreamingChunkModel, plan: StreamingPlan) {
         self.separator = separator
         self.plan = plan
         let fadeIn = (0..<plan.crossfade).map { Float($0 + 1) / Float(plan.crossfade + 1) }
@@ -202,7 +213,7 @@ public final class StreamingSeparator: @unchecked Sendable {
     }
 
     /// Stems plus the dry mix: `[stem0 L, stem0 R, …, mix L, mix R]`.
-    public var outputChannels: Int { separator.stemCount * 2 + 2 }
+    public var outputChannels: Int { separator.stemNames.count * 2 + 2 }
 
     /// Samples received but not yet emitted.
     public var pending: Int { received - emitted }

@@ -3,13 +3,52 @@ import CryptoKit
 import Foundation
 import StemSeparation
 
-/// The converted BS-Roformer weights. On first run Prism downloads the public checkpoint (700 MB),
-/// checks it and converts it for MLX, then keeps it here.
+/// Stores the verified model weights Prism downloads on demand.
 nonisolated enum ModelLocation {
     /// `PRISM_MODEL_DIR` points a copy of the app at another folder (to test a first-run download).
     static let folder = ProcessInfo.processInfo.environment["PRISM_MODEL_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         ?? URL.applicationSupportDirectory.appendingPathComponent("Prism/Models", isDirectory: true)
     static let sw = folder.appendingPathComponent("BS-Roformer-SW.safetensors")
+    static let hq3 = folder.appendingPathComponent("UVR-MDX-NET-Inst_HQ_3.safetensors")
+    private static let hq3Digest = "72c307239fbc415c9f3c1ef83fee38d19ac98b4b893f1a5afc4345296f48eea8"
+    static let hq3Bytes: Int64 = 66_871_394
+    private static let hq3Source = URL(string: "https://huggingface.co/ssmall256/mlx-audio-separator/resolve/main/models/uvr-mdx-net-inst-hq3/model.safetensors")!
+
+    static var hasHQ3Weights: Bool { FileManager.default.fileExists(atPath: hq3.path) }
+
+    static func validateHQ3(at file: URL) throws {
+        let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        guard size.map(Int64.init) == hq3Bytes, try sha256(of: file) == hq3Digest else {
+            throw InstallError.corruptHQ3
+        }
+    }
+
+    @concurrent
+    static func installHQ3(report: @escaping @Sendable (Step) -> Void) async throws {
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let temporary = folder.appendingPathComponent(".hq3-\(UUID()).partial")
+        defer { try? files.removeItem(at: temporary) }
+
+        try await download(hq3Source, to: temporary, expectedBytes: hq3Bytes, report: report)
+        report(.checking)
+        try validateHQ3(at: temporary)
+        try Task.checkCancellation()
+
+        if hasHQ3Weights {
+            guard try hq3.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw InstallError.corruptHQ3
+            }
+            _ = try files.replaceItemAt(hq3, withItemAt: temporary)
+        } else {
+            do {
+                try files.moveItem(at: temporary, to: hq3)
+            } catch CocoaError.fileWriteFileExists {
+                try validateHQ3(at: hq3)
+            }
+        }
+    }
+
     /// python-audio-separator's public release of the six-stem BS-Roformer SW checkpoint.
     static let source = URL(string: "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/BS-Roformer-SW.ckpt")!
     static let digest = "24e7d35ee9c64415673d3fd33e06a67cac2c103c5df6267ba1576459c775916e"
@@ -31,11 +70,13 @@ nonisolated enum ModelLocation {
 
     enum InstallError: LocalizedError {
         case corrupt
+        case corruptHQ3
         case server(Int)
         case space(needed: Int64)
         var errorDescription: String? {
             switch self {
             case .corrupt: "The downloaded file was damaged."
+            case .corruptHQ3: "The Inst HQ3 weights did not pass verification."
             case .server(let status): "The download server answered \(status). Try again in a minute."
             case .space(let needed):
                 "Prism needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) of free space to set up. Free up some space, then try again."
@@ -75,7 +116,7 @@ nonisolated enum ModelLocation {
             var attempt = 1
             while true {
                 do {
-                    try await download(url, to: checkpoint, report: report)
+                    try await download(url, to: checkpoint, expectedBytes: downloadBytes, report: report)
                     report(.checking)
                     let matches = try await Task.detached(priority: .userInitiated) { try sha256(of: checkpoint) == digest }.value
                     guard matches else { throw InstallError.corrupt }
@@ -134,7 +175,7 @@ nonisolated enum ModelLocation {
         return (listed + [source]).filter { seen.insert($0).inserted }
     }
 
-    private static func download(_ source: URL, to file: URL, report: @escaping @Sendable (Step) -> Void) async throws {
+    private static func download(_ source: URL, to file: URL, expectedBytes: Int64, report: @escaping @Sendable (Step) -> Void) async throws {
         let task = Box<URLSessionDownloadTask?>(nil)
         let observation = Box<NSKeyValueObservation?>(nil)
         defer { observation.value?.invalidate() }
@@ -157,7 +198,7 @@ nonisolated enum ModelLocation {
                 // The task's own byte counts: its `progress` object counts in percent units here.
                 observation.value = download.observe(\.countOfBytesReceived) { task, _ in
                     let expected = task.countOfBytesExpectedToReceive
-                    report(.downloading(received: task.countOfBytesReceived, total: expected > 0 ? expected : downloadBytes))
+                    report(.downloading(received: task.countOfBytesReceived, total: expected > 0 ? expected : expectedBytes))
                 }
                 task.value = download
                 // Cancelled before the task existed: the handler below had nothing to cancel.

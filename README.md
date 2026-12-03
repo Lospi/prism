@@ -42,6 +42,10 @@ On compatible macOS builds, open the **…** menu and choose a native option und
 
 To exercise a native playback pipeline with a local file, use `Prism --live-test <audio> --model appleAudioMix --offset 0` or `--model appleSoundIsolation`.
 
+## Inst HQ3 (Experimental)
+
+In **More → Separation Model**, select **Inst HQ3 (Experimental)**. Prism downloads the 67 MB FP32 MLX weights directly from the conversion publisher on first selection, verifies them, and saves a local copy. Inst HQ3 shows **Vocals** and **Backing Track** faders. [Model card](https://huggingface.co/ssmall256/mlx-audio-separator/blob/main/cards/uvr-mdx-net-inst-hq3.md) · [Third-party notices](THIRD_PARTY_NOTICES.md#inst-hq3-weights)
+
 ## Build it yourself
 
 You need a Mac with Apple silicon, macOS 26, Xcode 26 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`) and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
@@ -58,6 +62,16 @@ Choose your own team under Signing & Capabilities (or set `DEVELOPMENT_TEAM` in 
 Use a **Release** build for performance measurements so Xcode optimizes the Swift packages as well as the app.
 
 `Packages/StemSeparation` is a standalone Swift package. Its tests that need the model read file paths from environment variables; see the top of `StemSeparationTests.swift`.
+
+### Inst HQ3 live testing
+
+The live plan uses 1.46 seconds of context, 300 ms steps and 80 ms lookahead. Run the live test with a local audio file and the installed weights.
+
+```sh
+Prism --live-test mix.wav --model inst-hq3 --offset 0 --seconds 30 --out live-hq3
+```
+
+Use `--hq3-weights model.safetensors` to supply a local copy of the verified weights. Add `--reference-backing backing.wav` to measure delay and separation quality against an aligned backing-track reference.
 
 ## Licence
 

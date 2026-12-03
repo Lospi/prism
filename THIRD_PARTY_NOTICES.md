@@ -4,7 +4,7 @@ Prism is licensed under the GNU General Public License v3.0 (see `LICENSE`). It 
 
 ## mlx-audio-separator
 
-The BS-Roformer model code and the checkpoint key mapping in `Packages/StemSeparation` are ported from mlx-audio-separator's MLX implementation: https://github.com/ssmall256/mlx-audio-separator
+The BS-Roformer and Inst HQ3 ConvTDFNet model code and checkpoint key mapping in `Packages/StemSeparation` are adapted from mlx-audio-separator's MLX implementation. [mlx-audio-separator](https://github.com/ssmall256/mlx-audio-separator)
 
 ```
 MIT License
@@ -182,3 +182,9 @@ Band-Split RoFormer is described in *Music Source Separation with Band-Split RoP
 ## Model weights
 
 Prism doesn't include any model weights. On first run it downloads the BS-Roformer SW checkpoint (six stems) from python-audio-separator's public model release (https://github.com/nomadkaraoke/python-audio-separator), checks its SHA-256 and converts it on your Mac. The weights are not covered by Prism's licence.
+
+### Inst HQ3 weights
+
+Prism credits Ultimate Vocal Remover and its developers, Anjok07 and aufr33, for UVR-MDX-NET Inst HQ3, and ssmall256 for the FP32 MLX conversion. The original `UVR-MDX-NET-Inst_HQ_3.onnx` is listed in the official UVR catalog and published through the TRvlvr model release. [UVR model catalog](https://github.com/Anjok07/ultimatevocalremovergui/blob/master/models/MDX_Net_Models/model_data/model_name_mapper.json) · [Original release](https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models)
+
+UVR asks third-party developers who use its models to honor MIT and credit its developers. The original release and MLX conversion provide no license notice specific to the Inst HQ3 weights. When Inst HQ3 is selected, Prism downloads the MLX file directly from the conversion publisher and verifies its SHA-256 before saving it locally. [UVR licensing statement](https://github.com/Anjok07/ultimatevocalremovergui#license) · [MLX weight notice](https://huggingface.co/ssmall256/mlx-audio-separator/blob/main/cards/uvr-mdx-net-inst-hq3.md#license-and-attribution)
