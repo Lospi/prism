@@ -17,8 +17,10 @@ struct PrismPanel: View {
                 NowPlayingHeader(model: model)
                 if case .failed(let message) = model.status {
                     Notice(symbol: "exclamationmark.triangle.fill", tint: .orange, text: message)
-                } else if model.permissionProblem {
-                    PermissionNotice()
+                } else if model.status == .capturePermissionDenied {
+                    AudioCaptureNotice(permissionDenied: true)
+                } else if model.noAudioInput {
+                    AudioCaptureNotice(permissionDenied: false)
                 } else if model.nowPlaying.automationDenied {
                     AutomationNotice(app: model.source.name)
                 }
@@ -423,7 +425,7 @@ private struct StatusLabel: View {
         switch model.status {
         case .live: model.stats?.playing == true ? .green : .secondary
         case .installing, .loading, .waiting: .orange
-        case .failed: .red
+        case .failed, .capturePermissionDenied: .red
         case .off: .secondary.opacity(0.5)
         }
     }
@@ -439,7 +441,7 @@ private struct StatusLabel: View {
             }
         case .loading: return "Loading model…"
         case .waiting(let message): return message
-        case .failed: return "Couldn't start"
+        case .failed, .capturePermissionDenied: return "Couldn't start"
         case .live:
             guard let stats = model.stats else { return "Listening" }
             if model.nowPlaying.supportsTransport && !model.nowPlaying.isPlaying { return "Paused · \(model.mode.title)" }
@@ -474,12 +476,18 @@ private struct Notice: View {
     }
 }
 
-private struct PermissionNotice: View {
+private struct AudioCaptureNotice: View {
+    let permissionDenied: Bool
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Notice(symbol: "lock.fill", tint: .orange,
-                   text: "Prism can't hear the music yet. Allow it under Screen & System Audio Recording, then turn Prism off and on.")
-            Button("Open Privacy Settings") {
+            Notice(
+                symbol: permissionDenied ? "lock.fill" : "waveform.slash", tint: .orange,
+                text: permissionDenied
+                    ? "macOS denied Prism access to the audio tap. Allow Prism under Screen & System Audio Recording, then turn Prism off and on."
+                    : "Prism isn’t receiving audio. If audio is playing, check that Prism can record system audio, then turn Prism off and on."
+            )
+            Button("Open Audio Recording Settings") {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
             }
             .buttonStyle(.glass)

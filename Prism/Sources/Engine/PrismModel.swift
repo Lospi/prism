@@ -102,6 +102,7 @@ final class PrismModel {
         case waiting(String)
         case live
         case failed(String)
+        case capturePermissionDenied
     }
 
     private(set) var status = Status.off {
@@ -131,7 +132,7 @@ final class PrismModel {
         }
     }
     private(set) var stats: LiveEngine.Stats?
-    private(set) var permissionProblem = false
+    private(set) var noAudioInput = false
     let nowPlaying = NowPlaying()
     let perf = PerfRecorder()
 
@@ -140,12 +141,17 @@ final class PrismModel {
     private var tappedProcesses: [AudioObjectID] = []
     private var listeners: [AudioListener] = []
     private var statsTimer: Timer?
-    private var silentSince: Date?
+    private var silentSince: ContinuousClock.Instant?
     /// Rebuilds the tap if the output device's sample rate changes under it (AirPods switching to a call).
     private var rateListener: AudioListener?
 
     var isOn: Bool { status != .off }
-    var isFailed: Bool { if case .failed = status { true } else { false } }
+    var isFailed: Bool {
+        switch status {
+        case .failed, .capturePermissionDenied: true
+        default: false
+        }
+    }
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: "source"),
@@ -243,6 +249,7 @@ final class PrismModel {
     /// Debug: listen to one process, with the speakers silent.
     func debugTap(pid: pid_t) {
         source = AudioSource(id: "pid-\(pid)", name: "Test player", target: .pids([pid]), bundleID: nil)
+        nowPlaying.bundleID = source.bundleID
         debugSilent = true
     }
 
@@ -404,7 +411,7 @@ final class PrismModel {
         statsTimer = nil
         stats = nil
         tappedProcesses = []
-        permissionProblem = false
+        noAudioInput = false
         silentSince = nil
         status = .off
         UserDefaults.standard.set(false, forKey: "on")
@@ -440,7 +447,7 @@ final class PrismModel {
         engine?.stop()
         engine = nil
         rateListener = nil
-        permissionProblem = false
+        noAudioInput = false
         silentSince = nil
         let processes = ProcessTap.processes(for: source.target)
         tappedProcesses = processes
@@ -466,7 +473,8 @@ final class PrismModel {
         } catch {
             engine = nil
             settingUp = false
-            status = .failed(error.localizedDescription)
+            status = (error as? ProcessTap.CaptureError) == .permissionDenied
+                ? .capturePermissionDenied : .failed(error.localizedDescription)
         }
     }
 
@@ -499,14 +507,30 @@ final class PrismModel {
             }
             stats = latest
         }
-        // The player says it's playing but the tap hears nothing: almost always the audio-capture permission.
-        if nowPlaying.supportsTransport, nowPlaying.isPlaying, !latest.receivingAudio {
-            silentSince = silentSince ?? Date()
-            permissionProblem = Date().timeIntervalSince(silentSince!) > 4
+        // Core Audio can deliver silence even when permission is denied. Only show
+        // recovery guidance when there's reason to expect audio from the source.
+        if !latest.receivingAudio, sourceHasActiveOutput {
+            let now = ContinuousClock.now
+            let start = silentSince ?? now
+            silentSince = start
+            if !noAudioInput, now - start >= .seconds(4) { noAudioInput = true }
         } else {
             silentSince = nil
-            permissionProblem = false
+            if noAudioInput { noAudioInput = false }
         }
+    }
+
+    private var sourceHasActiveOutput: Bool {
+        if nowPlaying.supportsTransport, !nowPlaying.automationDenied,
+           nowPlaying.isPlaying || nowPlaying.track != nil {
+            return nowPlaying.isPlaying
+        }
+        if source.target == .system {
+            return AudioObjects.processes.contains {
+                AudioObjects.isRunningOutput($0) && AudioObjects.pid(ofProcess: $0) != getpid()
+            }
+        }
+        return tappedProcesses.contains(where: AudioObjects.isRunningOutput)
     }
 
     // MARK: Launch at login
