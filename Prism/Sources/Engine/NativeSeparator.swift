@@ -15,7 +15,14 @@ nonisolated protocol NativeSeparator: AnyObject, Sendable {
 
 nonisolated struct NativeSeparatorFailure: LocalizedError {
     let operation: String
+    /// True only when this macOS build definitively lacks or mismatches the native backend.
+    let isUnsupported: Bool
     var errorDescription: String? { operation }
+
+    init(operation: String, isUnsupported: Bool = false) {
+        self.operation = operation
+        self.isUnsupported = isUnsupported
+    }
 
     static func check(_ status: OSStatus, _ backend: String, _ operation: String) throws {
         guard status == noErr else { throw Self(operation: "\(backend) could not \(operation) (\(status)).") }
@@ -203,7 +210,7 @@ nonisolated final class NativeUnitInput {
         var size = UInt32(MemoryLayout<Double>.size)
         try NativeSeparatorFailure.check(AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0,
                                                               &latency, &size), backend, "read latency")
-        guard latency > 0, latency < 2 else { throw NativeSeparatorFailure(operation: unsupported) }
+        guard latency > 0, latency < 2 else { throw NativeSeparatorFailure(operation: unsupported, isUnsupported: true) }
         return Int((latency * sampleRate).rounded())
     }
 }
