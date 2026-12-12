@@ -84,9 +84,11 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     private let planRequest = Mutex<StreamingPlan?>(nil)
     private let running = Atomic<Bool>(true)
     private let failure = Mutex<String?>(nil)
-    /// Wakes the worker early for a flush, a mode change or stop.
+    /// Wakes the worker early for a flush, a mode change, stop, or hold release.
     private let wake = DispatchSemaphore(value: 0)
     private let workerCompletion = DispatchGroup()
+    /// Notifies the owner immediately when the worker records a fatal error.
+    var onFailure: (@Sendable (String) -> Void)?
 
     // Statistics.
     private let fedFrames = Atomic<Int>(0)
@@ -201,7 +203,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 do {
                     try engine.work(native: separator)
                 } catch {
-                    engine.failure.withLock { $0 = error.localizedDescription }
+                    engine.recordFailure(error.localizedDescription)
                 }
             }
         }
@@ -235,11 +237,23 @@ nonisolated final class LiveEngine: @unchecked Sendable {
 
     var failureMessage: String? { failure.withLock { $0 } }
 
+    private func recordFailure(_ message: String) {
+        let shouldNotify = failure.withLock { existing -> Bool in
+            guard existing == nil else { return false }
+            existing = message
+            return true
+        }
+        if shouldNotify { onFailure?(message) }
+    }
+
     // MARK: Control (any thread)
 
     /// Stops the output instantly and freezes the pipeline (the source paused). Resuming plays on
     /// from exactly where it stopped, so pausing costs no latency.
-    func setHold(_ value: Bool) { hold.store(value, ordering: .releasing) }
+    func setHold(_ value: Bool) {
+        let wasHeld = hold.exchange(value, ordering: .acquiringAndReleasing)
+        if wasHeld && !value { wake.signal() }
+    }
 
     /// Drops everything in flight (a new track or a seek).
     func flush() { flushRequests.add(1, ordering: .releasing); wake.signal() }
@@ -275,7 +289,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     /// Records since the last call.
     func drainChunkRecords() -> [ChunkRecord] { chunkRecords.withLock { records in defer { records = [] }; return records } }
 
-    struct CallbackReport {
+    struct CallbackReport: Sendable {
         /// The slowest callback since the last call, wall clock and the thread's own CPU, seconds.
         var peak: Double
         var peakCPU: Double
@@ -300,6 +314,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         var underruns: Int
         var receivingAudio: Bool
         var playing: Bool
+        var held: Bool = false
         var plan: StreamingPlan
     }
 
@@ -307,10 +322,12 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         let plan = currentPlan.withLock { $0 }
         let ms = chunkMilliseconds.load(ordering: .relaxed)
         let latency = Double(fedFrames.load(ordering: .relaxed) - playedFrames.load(ordering: .relaxed)) / rate
+        let isHeld = hold.load(ordering: .relaxed)
         return Stats(latency: max(latency, 0), chunkMilliseconds: ms,
                      load: Double(ms) / 1000 / max(stepSeconds, 1e-6),
-                     underruns: underrunCount.load(ordering: .relaxed), receivingAudio: inputActive.load(ordering: .relaxed),
-                     playing: playing.load(ordering: .relaxed), plan: plan)
+                     underruns: underrunCount.load(ordering: .relaxed),
+                     receivingAudio: inputActive.load(ordering: .relaxed) && !isHeld,
+                     playing: playing.load(ordering: .relaxed), held: isHeld, plan: plan)
     }
 
     // MARK: Worker
@@ -321,9 +338,11 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             : StreamResampler(from: rate, to: StreamingSeparator.sampleRate, channels: 2)
         let fromModel = rate == StreamingSeparator.sampleRate ? nil
             : StreamResampler(from: StreamingSeparator.sampleRate, to: rate, channels: slotCount * 2)
+        var input: [[Float]] = [[], []]
         var flushes = flushRequests.load(ordering: .acquiring)
         let clock = ContinuousClock()
         var idleSince = clock.now
+        var cacheCleared = false
         var resampleIn = 0.0
 
         var failedInARow = 0
@@ -363,24 +382,35 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 restart()
             }
 
-            let input = inputRing.readAll()
+            inputRing.readAll(into: &input)
             let resampleStarted = clock.now
-            if !input.isEmpty {
+            if !input[0].isEmpty {
                 let converted = toModel?.process(input) ?? input
                 if let left = converted.first, !left.isEmpty { streaming.append(left: left, right: converted[1]) }
                 resampleIn += (clock.now - resampleStarted).seconds
             }
             guard streaming.canProcess else {
-                if clock.now - idleSince > .seconds(20) {
+                if !cacheCleared, clock.now - idleSince > .seconds(20) {
                     separator.releaseCache()
-                    idleSince = clock.now
+                    cacheCleared = true
                 }
-                // Sleep until the next step's input should have arrived (it comes in real time), at most
-                // 50 ms so resampling stays incremental; a flush, a mode change or stop wakes it early.
-                // Polling every 4 ms instead woke the Mac about 250 times a second, even when paused.
-                let missing = Double(streaming.requiredPending - streaming.pending) / StreamingSeparator.sampleRate
-                    - Double(inputRing.available) / rate
-                _ = wake.wait(timeout: .now() + min(max(missing, 0.002), 0.05))
+                // Sleep until the next step's input should have arrived (it comes in real time).
+                // Back off while held or silent so the high-QoS worker doesn't spin the CPU;
+                // resume, flush, mode change, or stop wakes it immediately via `wake`, while
+                // keeping the real-time audio callback free of semaphore syscalls.
+                let stepSeconds = Double(streaming.effectiveStep) / StreamingSeparator.sampleRate
+                let timeout: Double
+                if hold.load(ordering: .acquiring), inputRing.available == 0 {
+                    timeout = 0.5
+                } else if !inputActive.load(ordering: .relaxed), inputRing.available == 0 {
+                    timeout = min(0.15, max(0.08, stepSeconds * 0.35))
+                } else {
+                    let activeCap = min(0.2, max(0.05, stepSeconds * 0.25))
+                    let missing = Double(streaming.requiredPending - streaming.pending) / StreamingSeparator.sampleRate
+                        - Double(inputRing.available) / rate
+                    timeout = min(max(missing, 0.002), activeCap)
+                }
+                _ = wake.wait(timeout: .now() + timeout)
                 continue
             }
             let pendingBefore = streaming.pending
@@ -393,7 +423,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             if separator.failures != failuresBefore {
                 failedInARow += 1
                 if failedInARow >= 3 {
-                    failure.withLock { $0 = "Prism stopped because the GPU kept reporting errors. Turn Prism on to try again." }
+                    recordFailure("Prism stopped because the GPU kept reporting errors. Turn Prism on to try again.")
                 }
             } else {
                 failedInARow = 0
@@ -416,6 +446,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 updateAdaptiveFloor()
             }
             idleSince = clock.now
+            cacheCleared = false
             // A flush that arrived mid-chunk makes this block stale.
             guard flushRequests.load(ordering: .acquiring) == flushes else { signposter.endInterval("chunk", signpost); continue }
             let outStarted = clock.now
@@ -526,8 +557,16 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 }
             }
             let queued = pendingLeft.count - readHead
-            let missing = Double(blockSize - queued) / modelRate - Double(inputRing.available) / rate
-            _ = wake.wait(timeout: .now() + min(max(missing, 0.002), 0.02))
+            let timeout: Double
+            if hold.load(ordering: .acquiring), inputRing.available == 0, queued < blockSize {
+                timeout = 0.5
+            } else if !inputActive.load(ordering: .relaxed), inputRing.available == 0, queued < blockSize {
+                timeout = 0.08
+            } else {
+                let missing = Double(blockSize - queued) / modelRate - Double(inputRing.available) / rate
+                timeout = min(max(missing, 0.002), 0.02)
+            }
+            _ = wake.wait(timeout: .now() + timeout)
         }
     }
 
@@ -609,6 +648,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         }
         if hold.load(ordering: .relaxed) {
             pendingSilence = 0
+            inputActive.store(false, ordering: .relaxed)
             return
         }
         guard silentRun < drain else {
