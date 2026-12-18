@@ -40,11 +40,49 @@ nonisolated final class RingBuffer: @unchecked Sendable {
         let start = written.load(ordering: .relaxed)
         let count = min(frames, capacity - (start - read.load(ordering: .acquiring)))
         guard count > 0 else { return }
+        let offset = start % capacity
+        let first = min(count, capacity - offset)
+        let second = count - first
+        if let source {
+            for c in 0..<channels {
+                let channel = storage + c * capacity
+                let srcOffset = Swift.min(c, stride - 1)
+                let dstFirst = channel + offset
+                for i in 0..<first {
+                    dstFirst[i] = source[i * stride + srcOffset]
+                }
+                if second > 0 {
+                    let tailSource = source + first * stride + srcOffset
+                    for i in 0..<second {
+                        channel[i] = tailSource[i * stride]
+                    }
+                }
+            }
+        } else {
+            let firstBytes = first * MemoryLayout<Float>.size
+            let secondBytes = second * MemoryLayout<Float>.size
+            for c in 0..<channels {
+                let channel = storage + c * capacity
+                memset(channel + offset, 0, firstBytes)
+                if second > 0 { memset(channel, 0, secondBytes) }
+            }
+        }
+        written.store(start + count, ordering: .releasing)
+    }
+
+    /// Writes planar blocks directly from raw channel pointers (zero intermediate array allocation).
+    func write(channelPointers: UnsafePointer<UnsafeMutablePointer<Float>>, frames: Int) {
+        let start = written.load(ordering: .relaxed)
+        let count = min(frames, capacity - (start - read.load(ordering: .acquiring)))
+        guard count > 0 else { return }
+        let offset = start % capacity
+        let first = min(count, capacity - offset)
+        let second = count - first
         for c in 0..<channels {
             let channel = storage + c * capacity
-            for i in 0..<count {
-                channel[(start + i) % capacity] = source.map { $0[i * stride + Swift.min(c, stride - 1)] } ?? 0
-            }
+            let src = channelPointers[c]
+            (channel + offset).update(from: src, count: first)
+            if second > 0 { channel.update(from: src + first, count: second) }
         }
         written.store(start + count, ordering: .releasing)
     }
@@ -67,6 +105,20 @@ nonisolated final class RingBuffer: @unchecked Sendable {
     }
 
     // MARK: Consumer
+
+    /// Returns a contiguous read pointer for `frames` of channel `c`, copying into `scratch`
+    /// only on the rare ring wrap-around boundary.
+    func readSpan(channel c: Int, frames: Int, scratch: UnsafeMutablePointer<Float>) -> UnsafePointer<Float> {
+        let offset = read.load(ordering: .relaxed) % capacity
+        let channel = storage + c * capacity
+        if offset + frames <= capacity {
+            return UnsafePointer(channel + offset)
+        }
+        let first = capacity - offset
+        scratch.update(from: channel + offset, count: first)
+        (scratch + first).update(from: channel, count: frames - first)
+        return UnsafePointer(scratch)
+    }
 
     /// Copies `frames` of one channel, starting `offset` frames into what's buffered, without consuming.
     func peek(channel c: Int, into destination: UnsafeMutablePointer<Float>, frames: Int, offset: Int = 0) {
