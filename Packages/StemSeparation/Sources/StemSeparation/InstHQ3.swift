@@ -33,9 +33,20 @@ private struct InstHQ3 {
         }
         decoder = try (0..<5).map { try SpectralBlock("dec_\($0)", weights: weights, dtype: dtype) }
         last = try Convolution("final_conv", weights: weights, dtype: dtype)
+
+        // Materialise folded weights in a single batched eval rather than once per layer.
+        var toEval: [MLXArray] = []
+        toEval.append(contentsOf: first.materializedWeights)
+        for block in encoder { toEval.append(contentsOf: block.materializedWeights) }
+        for conv in down { toEval.append(contentsOf: conv.materializedWeights) }
+        toEval.append(contentsOf: bottleneck.materializedWeights)
+        for conv in up { toEval.append(contentsOf: conv.materializedWeights) }
+        for block in decoder { toEval.append(contentsOf: block.materializedWeights) }
+        toEval.append(contentsOf: last.materializedWeights)
+        eval(toEval)
     }
 
-    func callAsFunction(_ mix: MLXArray, output: Range<Int>) -> MLXArray {
+    func callAsFunction(_ mix: MLXArray, output: Range<Int>, partialISTFT: Bool = true) -> MLXArray {
         let bins = Self.frequencies
         let inputLength = mix.dim(1)
         let requiredFrames = (inputLength + Self.hop - 1) / Self.hop + 1
@@ -62,12 +73,29 @@ private struct InstHQ3 {
         for i in decoder.indices {
             x = decoder[i](up[i](x) * skips[skips.count - 1 - i])
         }
+        let targetRange = (output.lowerBound + extensionLength)..<(output.upperBound + extensionLength)
+        let raw = last(x)
+        if !partialISTFT {
+            let predicted = raw.asType(.float32).reshaped(frames, bins, 2, 2).transposed(2, 0, 1, 3)
+            let complex = predicted[0..., 0..., 0..., 0]
+                + predicted[0..., 0..., 0..., 1] * MLXArray(real: 0, imaginary: 1)
+            let outputSpectrum = padded(complex, widths: [0, 0, [0, 1]])
+            return spectral.istft(outputSpectrum, length: length)[0..., targetRange]
+        }
+        // Only run float32 conversion, complex packing, and inverse STFT on frames covering `output`.
+        let half = Self.fftSize / 2
+        let f0 = max(0, (targetRange.lowerBound + half - Self.fftSize + Self.hop) / Self.hop)
+        let f1 = min(frames, (targetRange.upperBound - 1 + half) / Self.hop + 1)
+        let used = f1 - f0
         // The network predicts the instrumental spectrum directly, including its phase.
-        let predicted = last(x).asType(.float32).reshaped(frames, bins, 2, 2).transposed(2, 0, 1, 3)
+        let predicted = raw[0..., f0..<f1, 0..., 0...]
+            .asType(.float32)
+            .reshaped(used, bins, 2, 2)
+            .transposed(2, 0, 1, 3)
         let complex = predicted[0..., 0..., 0..., 0]
             + predicted[0..., 0..., 0..., 1] * MLXArray(real: 0, imaginary: 1)
         let outputSpectrum = padded(complex, widths: [0, 0, [0, 1]])
-        return spectral.istft(outputSpectrum, length: length)[0..., (output.lowerBound + extensionLength)..<(output.upperBound + extensionLength)]
+        return spectral.istft(outputSpectrum, firstFrame: f0, totalFrames: frames, samples: targetRange)
     }
 }
 
@@ -111,8 +139,9 @@ private struct Convolution {
             weight = raw.asType(dtype)
             bias = shift.asType(dtype)
         }
-        eval(weight, bias)
     }
+
+    var materializedWeights: [MLXArray] { [weight, bias] }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let y = transposed ? convTransposed2d(x, weight, stride: 2)
@@ -131,8 +160,9 @@ private struct FrequencyProjection {
         weight = try tensor(weights, prefix + ".tdf_linear\(stage).weight").T.asType(dtype)
         scale = normalization.scale.asType(dtype)
         offset = normalization.offset.asType(dtype)
-        eval(weight, scale, offset)
     }
+
+    var materializedWeights: [MLXArray] { [weight, scale, offset] }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let projected = matmul(x.transposed(0, 1, 3, 2), weight).transposed(0, 1, 3, 2)
@@ -151,6 +181,10 @@ private struct SpectralBlock {
         }
         reduction = try FrequencyProjection(prefix, stage: 1, weights: weights, dtype: dtype)
         restore = try FrequencyProjection(prefix, stage: 2, weights: weights, dtype: dtype)
+    }
+
+    var materializedWeights: [MLXArray] {
+        convolutions.flatMap(\.materializedWeights) + reduction.materializedWeights + restore.materializedWeights
     }
 
     func callAsFunction(_ input: MLXArray) -> MLXArray {
@@ -187,22 +221,54 @@ public final class InstHQ3ChunkSeparator: StreamingChunkModel, @unchecked Sendab
     }
 
     public func separate(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int, output: Range<Int>?) -> [Float] {
+        separate(left: left, right: right, count: count, output: output, partialISTFT: true)
+    }
+
+    func separate(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int,
+                  output: Range<Int>?, partialISTFT: Bool) -> [Float] {
         worker.lock()
         defer { worker.unlock() }
         let clock = ContinuousClock()
         let started = clock.now
         let range = output ?? 0..<count
-        let dry = Array(UnsafeBufferPointer(start: left, count: count))
-            + Array(UnsafeBufferPointer(start: right, count: count))
-        var peak: Float = 0
-        vDSP_maxmgv(dry, 1, &peak, vDSP_Length(dry.count))
-        let gain: Float = peak > 0.9 ? 0.9 / peak : 1
+        let outCount = range.count
+        var peak: Float = 0, peakRight: Float = 0
+        vDSP_maxmgv(left, 1, &peak, vDSP_Length(count))
+        vDSP_maxmgv(right, 1, &peakRight, vDSP_Length(count))
+        peak = max(peak, peakRight)
+
+        // ConvTDFNet has folded BatchNorm biases so zero input yields ~-50 dBFS residual noise.
+        // Bypass inference completely on silent windows to eliminate silence crackle and save GPU.
+        if peak < 1e-5 {
+            timing.withLock {
+                $0 = ChunkSeparator.Timing(prepare: (clock.now - started).seconds, graph: 0, gpu: 0, readback: 0)
+            }
+            return [Float](repeating: 0, count: 4 * outCount)
+        }
+
+        // Normalize both loud and quiet inputs toward the model's operating peak (capped at +60 dB)
+        // so ConvTDFNet's bias floor scales down proportionally even at very low source volume.
+        let maxBoost: Float = 1024
+        var gain: Float = min(0.9 / peak, maxBoost)
+
+        let planar = [Float](unsafeUninitializedCapacity: 2 * count) { buffer, initialized in
+            let dst = buffer.baseAddress!
+            if gain == 1 {
+                dst.update(from: left, count: count)
+                (dst + count).update(from: right, count: count)
+            } else {
+                vDSP_vsmul(left, 1, &gain, dst, 1, vDSP_Length(count))
+                vDSP_vsmul(right, 1, &gain, dst + count, 1, vDSP_Length(count))
+            }
+            initialized = 2 * count
+        }
+        let mix = MLXArray(planar, [2, count])
         let prepared = clock.now
         var built = prepared
         var evaluated = prepared
         do {
-            let backing = try withError {
-                let result = model(MLXArray(dry, [2, count]) * gain, output: range) / gain
+            var backing = try withError {
+                let result = model(mix, output: range, partialISTFT: partialISTFT)
                 built = clock.now
                 gpuTime.withLock { $0.active = built }
                 do {
@@ -217,22 +283,96 @@ public final class InstHQ3ChunkSeparator: StreamingChunkModel, @unchecked Sendab
                 }
                 return result.asArray(Float.self)
             }
-            if backing.allSatisfy(\.isFinite) {
-                let dryLeft = dry[range]
-                let dryRight = dry[(count + range.lowerBound)..<(count + range.upperBound)]
-                let vocals = zip(dryLeft, backing.prefix(range.count)).map { $0 - $1 }
-                    + zip(dryRight, backing.suffix(range.count)).map { $0 - $1 }
+            if gain != 1 {
+                var undo = 1 / gain
+                vDSP_vsmul(backing, 1, &undo, &backing, 1, vDSP_Length(backing.count))
+            }
+            if backing.count == 2 * outCount, backing.allSatisfy(\.isFinite) {
+                // Smoothly suppress model bias noise during silent gaps inside loud context windows
+                // using a symmetric stereo-linked RMS envelope of the dry input before deriving vocals.
+                Self.suppressSilentGaps(backing: &backing, dryLeft: left, dryRight: right, count: count, range: range, gain: gain)
+                let stems = [Float](unsafeUninitializedCapacity: 4 * outCount) { buffer, initialized in
+                    let dst = buffer.baseAddress!
+                    backing.withUnsafeBufferPointer { bBuf in
+                        let bLeft = bBuf.baseAddress!
+                        let bRight = bLeft + outCount
+                        // vDSP_vsub(B, 1, A, 1, C, 1, n) computes C = A - B (vocals = dry - backing).
+                        vDSP_vsub(bLeft, 1, left + range.lowerBound, 1, dst, 1, vDSP_Length(outCount))
+                        vDSP_vsub(bRight, 1, right + range.lowerBound, 1, dst + outCount, 1, vDSP_Length(outCount))
+                        (dst + 2 * outCount).update(from: bLeft, count: outCount)
+                        (dst + 3 * outCount).update(from: bRight, count: outCount)
+                    }
+                    initialized = 4 * outCount
+                }
                 timing.withLock {
                     $0 = ChunkSeparator.Timing(prepare: (prepared - started).seconds, graph: (built - prepared).seconds,
                                                gpu: (evaluated - built).seconds, readback: (clock.now - evaluated).seconds)
                 }
-                return vocals + backing
+                return stems
             }
         } catch {
             // The streaming engine stops after repeated inference failures.
         }
         errors.add(1, ordering: .relaxed)
-        return [Float](repeating: 0, count: 4 * range.count)
+        return [Float](repeating: 0, count: 4 * outCount)
+    }
+
+    /// Attenuates `backing` smoothly to zero where local stereo `dry` energy drops into near-silence
+    /// relative to the model's scaled bias floor (-56 to -76 dBFS in normalized model space over a
+    /// symmetric ~23 ms window), leaving audible music untouched at any playback volume.
+    private static func suppressSilentGaps(backing: inout [Float], dryLeft: UnsafePointer<Float>,
+                                           dryRight: UnsafePointer<Float>, count: Int, range: Range<Int>, gain: Float) {
+        let outCount = range.count
+        guard outCount > 0 else { return }
+        let halfWindow = 512 // ~11.6 ms each side (~23 ms total)
+        let invGain = 1.0 / Double(gain)
+        let loRMS: Double = 1.5e-4 * invGain // ~-76 dBFS in normalized model space
+        let hiRMS: Double = 1.5e-3 * invGain // ~-56 dBFS in normalized model space
+        let loSq = loRMS * loRMS
+        let hiSq = hiRMS * hiRMS
+        let invSpan = 1.0 / (hiRMS - loRMS)
+
+        // Running window [winStart, winEnd) over dry stereo power (0.5 * (L^2 + R^2)).
+        var winStart = max(0, range.lowerBound - halfWindow)
+        var winEnd = min(count, range.lowerBound + halfWindow + 1)
+        var energySum = 0.0
+        for j in winStart..<winEnd {
+            let l = Double(dryLeft[j]), r = Double(dryRight[j])
+            energySum += 0.5 * (l * l + r * r)
+        }
+
+        backing.withUnsafeMutableBufferPointer { buf in
+            let bLeft = buf.baseAddress!
+            let bRight = bLeft + outCount
+            for i in 0..<outCount {
+                let center = range.lowerBound + i
+                let targetStart = max(0, center - halfWindow)
+                let targetEnd = min(count, center + halfWindow + 1)
+                while winEnd < targetEnd {
+                    let l = Double(dryLeft[winEnd]), r = Double(dryRight[winEnd])
+                    energySum += 0.5 * (l * l + r * r)
+                    winEnd += 1
+                }
+                while winStart < targetStart {
+                    let l = Double(dryLeft[winStart]), r = Double(dryRight[winStart])
+                    energySum -= 0.5 * (l * l + r * r)
+                    winStart += 1
+                }
+                let meanSq = max(0.0, energySum) / Double(max(winEnd - winStart, 1))
+                if meanSq < hiSq {
+                    let gate: Float
+                    if meanSq <= loSq {
+                        gate = 0
+                    } else {
+                        let t = (meanSq.squareRoot() - loRMS) * invSpan
+                        // Smoothstep (3t^2 - 2t^3) for click-free transitions.
+                        gate = Float(t * t * (3.0 - 2.0 * t))
+                    }
+                    bLeft[i] *= gate
+                    bRight[i] *= gate
+                }
+            }
+        }
     }
 
     public func releaseCache() { Memory.clearCache() }
