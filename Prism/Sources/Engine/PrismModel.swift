@@ -233,6 +233,10 @@ final class PrismModel {
     private var outputNominalRate = 0.0
     /// Coalesces rapid Core Audio route/process notifications so device switches don't rebuild twice.
     private var rebuildTask: Task<Void, Never>?
+    /// Releases idle MLX model weights after Prism stays off for a while so unified RAM returns to macOS.
+    private var idleUnloadTask: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private static let idleUnloadDelay: Duration = .seconds(300)
 
     var isOn: Bool { status != .off }
     var isFailed: Bool {
@@ -274,6 +278,44 @@ final class PrismModel {
             separationModel = model
             stems = stemCatalogue
         }
+
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.handleMemoryPressure() }
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
+    }
+
+    private func handleMemoryPressure() {
+        if (!isOn && engine == nil) || usesNativeModel {
+            unloadPreparedModel()
+        } else if let engine, !engine.stats.playing {
+            prepared?.separator.releaseCache()
+        }
+    }
+
+    private func scheduleIdleModelUnload() {
+        idleUnloadTask?.cancel()
+        guard prepared != nil else { return }
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.idleUnloadDelay)
+            guard !Task.isCancelled, let self else { return }
+            guard (!self.isOn && self.engine == nil) || self.usesNativeModel else { return }
+            self.unloadPreparedModel()
+        }
+    }
+
+    private func cancelIdleModelUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+    }
+
+    private func unloadPreparedModel() {
+        cancelIdleModelUnload()
+        guard prepared != nil else { return }
+        prepared = nil
+        Memory.clearCache()
     }
 
     private func handleNativePreparationFailure(_ model: SeparationModel, error: any Error) {
@@ -302,7 +344,12 @@ final class PrismModel {
         let preset = activePreset
         if isOn { turnOff() }
         separationModel = model
-        if !model.isNative, prepared?.model != model { prepared = nil }
+        if !model.isNative, prepared?.model != model {
+            prepared = nil
+            Memory.clearCache()
+        } else if model.isNative, prepared != nil {
+            scheduleIdleModelUnload()
+        }
         UserDefaults.standard.set(model.rawValue, forKey: "separationModel")
         stems = stemCatalogue
         bypass = false
@@ -432,6 +479,7 @@ final class PrismModel {
     func turnOn() {
         if isFailed { turnOff() }   // a retry starts from a clean slate
         guard status == .off else { return }
+        if !usesNativeModel { cancelIdleModelUnload() }
         UserDefaults.standard.set(true, forKey: "on")
         if usesNativeModel || separator != nil {
             // The MLX model stays loaded while Prism is off, so turning back on is instant.
@@ -586,12 +634,14 @@ final class PrismModel {
         if model == .instHQ3 {
             try ModelLocation.validateHQ3(at: ModelLocation.hq3)
             try Task.checkCancellation()
-            separator = try InstHQ3ChunkSeparator(weights: ModelLocation.hq3)
+            // ConvTDFNet predicts the complex spectrum directly (not a mask), so float16
+            // adds an audible signal-independent quantization floor (~-55 dBFS) on quiet audio.
+            separator = try InstHQ3ChunkSeparator(weights: ModelLocation.hq3, precision: .float32)
         } else {
             separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
         }
-        // Leave room to reuse a chunk of GPU buffers while returning unused memory to the system.
-        Memory.cacheLimit = 1_600_000_000
+        // Scale buffer cache limit to the model so small models don't pin excess unified memory.
+        Memory.cacheLimit = model == .instHQ3 ? 1_000_000_000 : 1_400_000_000
         let silence = [Float](repeating: 1e-4, count: plan.context)
         let emitEnd = plan.context - plan.lookahead
         let wanted = (emitEnd - plan.step - plan.crossfade) ..< emitEnd
@@ -623,8 +673,10 @@ final class PrismModel {
         silentSince = nil
         status = .off
         UserDefaults.standard.set(false, forKey: "on")
-        // Keep the model for a quick restart, but give its GPU buffers back.
-        separator?.releaseCache()
+        // Keep the model briefly for a quick restart, give its GPU buffers back immediately,
+        // and unload its weights after prolonged idle.
+        prepared?.separator.releaseCache()
+        scheduleIdleModelUnload()
     }
 
     /// Rebuilds the tap when the output device or the source's processes change.
