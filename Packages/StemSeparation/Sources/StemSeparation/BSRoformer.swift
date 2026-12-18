@@ -135,13 +135,13 @@ private struct Linear {
 /// `x / max(‖x‖, ε) · √dim · γ` (lucidrains' RMSNorm, which is an L2 norm in disguise).
 private struct L2Norm {
     let gamma: MLXArray
-    let gain: MLXArray
 
     init(_ w: Weights, _ prefix: String) throws {
-        let gamma = try weight(w, "\(prefix).weight")
-        self.gamma = gamma
-        gain = gamma * Float(gamma.dim(0)).squareRoot()
+        gamma = try weight(w, "\(prefix).weight")
     }
+
+    /// Pre-scaled gain used when batching band-split norms at load time.
+    var gain: MLXArray { gamma * Float(gamma.dim(0)).squareRoot() }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         MLXFast.rmsNorm(x, weight: gamma, eps: 1e-12)
@@ -149,41 +149,52 @@ private struct L2Norm {
 }
 
 private struct Attention {
+    private enum Projection {
+        /// Fused `[Q, K, V, gates]` weight for full-sequence attention; releases original `toQKV`/`toGates`.
+        case fused(qkvGates: MLXArray, gatesBias: MLXArray)
+        /// Fused weights with split `[Q, gates]` / `[K, V]` for the final time layer's partial-query path.
+        case fusedWithQuerySplit(qkvGates: MLXArray, qGates: MLXArray, kv: MLXArray, gatesBias: MLXArray)
+        /// Unfused fallback when weights are quantized (or gates lack bias).
+        case separate(toQKV: Linear, toGates: Linear)
+    }
+
     let norm: L2Norm
-    let toQKV: Linear
-    let toGates: Linear
+    private let projection: Projection
     let toOut: Linear
     let heads: Int
     let dimHead: Int
-    /// Fused weights for the unquantized path: avoids launching two matmuls over the same `x`.
-    let qkvGatesWeight: MLXArray?
-    let qGatesWeight: MLXArray?
-    let kvWeight: MLXArray?
-    let gatesBias: MLXArray?
 
-    init(_ w: Weights, _ prefix: String, heads: Int, dimHead: Int) throws {
+    init(_ w: Weights, _ prefix: String, heads: Int, dimHead: Int, supportsQueryRange: Bool = false) throws {
         norm = try L2Norm(w, "\(prefix).norm")
-        toQKV = try Linear(w, "\(prefix).to_qkv", bias: false)
-        toGates = try Linear(w, "\(prefix).to_gates")
+        let toQKV = try Linear(w, "\(prefix).to_qkv", bias: false)
+        let toGates = try Linear(w, "\(prefix).to_gates")
         toOut = try Linear(w, "\(prefix).to_out.layers.0", bias: false)
         self.heads = heads
         self.dimHead = dimHead
         if !toQKV.isQuantized, !toGates.isQuantized, let bias = toGates.bias {
-            let hd = heads * dimHead
-            qkvGatesWeight = concatenated([toQKV.weight, toGates.weight], axis: 1)
-            qGatesWeight = concatenated([toQKV.weight[0..., 0 ..< hd], toGates.weight], axis: 1)
-            kvWeight = toQKV.weight[0..., hd ..< 3 * hd]
-            gatesBias = bias
+            let qkvGates = concatenated([toQKV.weight, toGates.weight], axis: 1)
+            if supportsQueryRange {
+                let hd = heads * dimHead
+                let qGates = concatenated([toQKV.weight[0..., 0 ..< hd], toGates.weight], axis: 1)
+                let kv = toQKV.weight[0..., hd ..< 3 * hd]
+                projection = .fusedWithQuerySplit(qkvGates: qkvGates, qGates: qGates, kv: kv, gatesBias: bias)
+            } else {
+                projection = .fused(qkvGates: qkvGates, gatesBias: bias)
+            }
         } else {
-            qkvGatesWeight = nil
-            qGatesWeight = nil
-            kvWeight = nil
-            gatesBias = nil
+            projection = .separate(toQKV: toQKV, toGates: toGates)
         }
     }
 
     var materializedWeights: [MLXArray] {
-        [qkvGatesWeight, qGatesWeight, kvWeight, toOut.weight].compactMap { $0 }
+        switch projection {
+        case .fused(let qkvGates, _):
+            [qkvGates, toOut.weight]
+        case .fusedWithQuerySplit(let qkvGates, let qGates, let kv, _):
+            [qkvGates, qGates, kv, toOut.weight]
+        case .separate:
+            [toOut.weight]
+        }
     }
 
     func callAsFunction(_ input: MLXArray, queryRange: Range<Int>? = nil) -> MLXArray {
@@ -195,7 +206,8 @@ private struct Attention {
             let used = queryRange.count
             let xq = x[0..., queryRange, 0...]
             let q: MLXArray, k: MLXArray, v: MLXArray, gates: MLXArray
-            if let qGatesWeight, let kvWeight, let gatesBias {
+            switch projection {
+            case .fusedWithQuerySplit(_, let qGatesWeight, let kvWeight, let gatesBias):
                 let qg = matmul(xq, qGatesWeight)
                 q = RoPE(qg[0..., 0..., 0 ..< hd].reshaped(batch, used, heads, dimHead).transposed(0, 2, 1, 3),
                          dimensions: dimHead, traditional: true, base: 10_000, scale: 1, offset: queryRange.lowerBound)
@@ -203,7 +215,15 @@ private struct Attention {
                 let kv = matmul(x, kvWeight).reshaped(batch, length, 2, heads, dimHead).transposed(2, 0, 3, 1, 4)
                 k = RoPE(kv[0], dimensions: dimHead, traditional: true, base: 10_000, scale: 1, offset: 0)
                 v = kv[1]
-            } else {
+            case .fused(let qkvGatesWeight, let gatesBias):
+                let proj = matmul(x, qkvGatesWeight)
+                let qkv = proj[0..., 0..., 0 ..< 3 * hd].reshaped(batch, length, 3, heads, dimHead).transposed(2, 0, 3, 1, 4)
+                q = RoPE(qkv[0][0..., 0..., queryRange, 0...], dimensions: dimHead, traditional: true,
+                         base: 10_000, scale: 1, offset: queryRange.lowerBound)
+                k = RoPE(qkv[1], dimensions: dimHead, traditional: true, base: 10_000, scale: 1, offset: 0)
+                v = qkv[2]
+                gates = sigmoid(proj[0..., queryRange, (3 * hd)...] + gatesBias).transposed(0, 2, 1).expandedDimensions(axis: -1)
+            case .separate(let toQKV, let toGates):
                 let qkv = toQKV(x).reshaped(batch, length, 3, heads, dimHead).transposed(2, 0, 3, 1, 4)
                 q = RoPE(qkv[0][0..., 0..., queryRange, 0...], dimensions: dimHead, traditional: true,
                          base: 10_000, scale: 1, offset: queryRange.lowerBound)
@@ -218,11 +238,13 @@ private struct Attention {
         }
 
         let qkv: MLXArray, gates: MLXArray
-        if let qkvGatesWeight, let gatesBias {
+        switch projection {
+        case .fused(let qkvGatesWeight, let gatesBias),
+             .fusedWithQuerySplit(let qkvGatesWeight, _, _, let gatesBias):
             let proj = matmul(x, qkvGatesWeight)
             qkv = proj[0..., 0..., 0 ..< 3 * hd].reshaped(batch, length, 3, heads, dimHead).transposed(2, 0, 3, 1, 4)
             gates = sigmoid(proj[0..., 0..., (3 * hd)...] + gatesBias).transposed(0, 2, 1).expandedDimensions(axis: -1)
-        } else {
+        case .separate(let toQKV, let toGates):
             // (b, n, 3·h·d) → 3 × (b, h, n, d)
             qkv = toQKV(x).reshaped(batch, length, 3, heads, dimHead).transposed(2, 0, 3, 1, 4)
             // Per-head sigmoid gates: (b, n, h) → (b, h, n, 1).
@@ -260,9 +282,10 @@ private struct FeedForward {
 private struct Transformer {
     let layers: [(attention: Attention, feedForward: FeedForward)]
 
-    init(_ w: Weights, _ prefix: String, depth: Int, config: BSRoformerConfig) throws {
+    init(_ w: Weights, _ prefix: String, depth: Int, config: BSRoformerConfig, supportsQueryRange: Bool = false) throws {
         layers = try (0..<depth).map { i in
-            (try Attention(w, "\(prefix).layers_\(i).attn", heads: config.heads, dimHead: config.dimHead),
+            (try Attention(w, "\(prefix).layers_\(i).attn", heads: config.heads, dimHead: config.dimHead,
+                           supportsQueryRange: supportsQueryRange && i == depth - 1),
              try FeedForward(w, "\(prefix).layers_\(i).ff"))
         }
     }
@@ -424,7 +447,8 @@ final class BSRoformer {
         bandSplitPoints = points
 
         blocks = try (0..<config.depth).map { i in
-            (try Transformer(w, "layers_\(i).time_transformer", depth: config.timeTransformerDepth, config: config),
+            (try Transformer(w, "layers_\(i).time_transformer", depth: config.timeTransformerDepth, config: config,
+                             supportsQueryRange: i == config.depth - 1),
              try Transformer(w, "layers_\(i).freq_transformer", depth: config.freqTransformerDepth, config: config))
         }
         finalNorm = try L2Norm(w, "final_norm")
