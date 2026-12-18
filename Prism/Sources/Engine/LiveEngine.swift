@@ -60,6 +60,16 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             case .native: 0
             }
         }
+
+        /// Ring buffer durations sized to each backend's worst-case latency and catch-up headroom,
+        /// avoiding over-allocating non-pageable (`mlock`) memory on low-latency models and 96 kHz outputs.
+        var ringSeconds: (input: Double, output: Double) {
+            switch self {
+            case .native: (4, 4)
+            case .streaming(_, _, .instHQ3): (6, 6)
+            case .streaming: (14, 16)
+            }
+        }
     }
 
     private let tap: ProcessTap
@@ -71,11 +81,13 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     private let outputRing: RingBuffer
     private let rate: Double
 
-    // Shared with the UI. Plain floats: word-sized and only ever written whole.
-    let targetGains: UnsafeMutablePointer<Float>
+    // Shared between the UI and real-time audio thread using lock-free atomic IEEE-754 Float bit patterns.
+    private let targetGainBits: UnsafeMutablePointer<Atomic<UInt32>>
     private let currentGains: UnsafeMutablePointer<Float>
     /// Peak level per slot since the UI last read it (pre-fader, so muted stems still show activity).
-    let meters: UnsafeMutablePointer<Float>
+    private let meterBits: UnsafeMutablePointer<Atomic<UInt32>>
+    /// False while no meter window is visible, allowing the RT thread to skip muted-stem peak scans.
+    private let meteringEnabled = Atomic<Bool>(true)
 
     // Control.
     private let hold = Atomic<Bool>(false)
@@ -148,16 +160,18 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         silenceBatch = Int(rate * (backend.isNative ? 0.02 : 0.15))
         let slots = backend.stemNames.count + 1
         let plan = backend.plan
-        inputRing = RingBuffer(channels: 2, capacity: Int(rate * 20))
-        // Even Studio with catch-up keeps under ~12 s queued.
-        outputRing = RingBuffer(channels: slots * 2, capacity: Int(rate * 20))
-        targetGains = .allocate(capacity: slots)
-        targetGains.initialize(repeating: 1, count: slots)
-        targetGains[slots - 1] = 0
+        let ringSeconds = backend.ringSeconds
+        inputRing = RingBuffer(channels: 2, capacity: Int(rate * ringSeconds.input))
+        outputRing = RingBuffer(channels: slots * 2, capacity: Int(rate * ringSeconds.output))
+        targetGainBits = .allocate(capacity: slots)
         currentGains = .allocate(capacity: slots)
-        currentGains.initialize(from: targetGains, count: slots)
-        meters = .allocate(capacity: slots)
-        meters.initialize(repeating: 0, count: slots)
+        meterBits = .allocate(capacity: slots)
+        for slot in 0..<slots {
+            let initialGain: Float = slot == slots - 1 ? 0 : 1
+            (targetGainBits + slot).initialize(to: Atomic(initialGain.bitPattern))
+            currentGains[slot] = initialGain
+            (meterBits + slot).initialize(to: Atomic(0))
+        }
         mixLeft = .allocate(capacity: Self.maxFrames)
         mixRight = .allocate(capacity: Self.maxFrames)
         scratch = .allocate(capacity: Self.maxFrames * 2)
@@ -169,12 +183,39 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     }
 
     deinit {
-        targetGains.deallocate()
+        let slots = slotCount
+        targetGainBits.deinitialize(count: slots)
+        targetGainBits.deallocate()
         currentGains.deallocate()
-        meters.deallocate()
+        meterBits.deinitialize(count: slots)
+        meterBits.deallocate()
         mixLeft.deallocate()
         mixRight.deallocate()
         scratch.deallocate()
+    }
+
+    func setTargetGain(_ gain: Float, forSlot slot: Int) {
+        guard slot >= 0, slot < slotCount else { return }
+        targetGainBits[slot].store(gain.bitPattern, ordering: .relaxed)
+    }
+
+    func takeMeterPeak(forSlot slot: Int) -> Float {
+        guard slot >= 0, slot < slotCount else { return 0 }
+        return Float(bitPattern: meterBits[slot].exchange(0, ordering: .relaxed))
+    }
+
+    func setMeteringEnabled(_ enabled: Bool) {
+        meteringEnabled.store(enabled, ordering: .relaxed)
+    }
+
+    private func recordMeterPeak(_ peak: Float, forSlot slot: Int) {
+        var current = meterBits[slot].load(ordering: .relaxed)
+        while peak > Float(bitPattern: current) {
+            let (exchanged, original) = meterBits[slot].weakCompareExchange(
+                expected: current, desired: peak.bitPattern, ordering: .relaxed)
+            if exchanged { break }
+            current = original
+        }
     }
 
     var sampleRate: Double { rate }
@@ -449,11 +490,14 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             cacheCleared = false
             // A flush that arrived mid-chunk makes this block stale.
             guard flushRequests.load(ordering: .acquiring) == flushes else { signposter.endInterval("chunk", signpost); continue }
-            let outStarted = clock.now
-            let resampled = fromModel?.process(block) ?? block
-            let resampleOut = (clock.now - outStarted).seconds
             let headroom = Double(outputRing.available) / rate
-            outputRing.write(resampled)
+            let outStarted = clock.now
+            if let fromModel {
+                fromModel.process(block, into: outputRing)
+            } else {
+                outputRing.write(block)
+            }
+            let resampleOut = (clock.now - outStarted).seconds
             signposter.endInterval("chunk", signpost)
             let emitted = Double(block.first?.count ?? 0) / StreamingSeparator.sampleRate
             let record = ChunkRecord(
@@ -529,11 +573,14 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 guard running.load(ordering: .acquiring),
                       flushes == flushRequests.load(ordering: .acquiring) else { break }
                 guard let first = block.first, !first.isEmpty else { continue }
-                let outStarted = clock.now
-                let resampled = fromModel?.process(block) ?? block
-                let resampleOut = (clock.now - outStarted).seconds
                 let headroom = Double(outputRing.available) / rate
-                outputRing.write(resampled)
+                let outStarted = clock.now
+                if let fromModel {
+                    fromModel.process(block, into: outputRing)
+                } else {
+                    outputRing.write(block)
+                }
+                let resampleOut = (clock.now - outStarted).seconds
                 recordChunk(ChunkRecord(
                     time: Date(), emitted: Double(first.count) / modelRate,
                     backlog: Double(pendingLeft.count - readHead) / modelRate, headroom: headroom,
@@ -725,36 +772,62 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         let count = min(frames, available)
         let rampStep: Float = 1 / Float(rate * 0.012)
         let slots = slotCount
+        let meterVisible = meteringEnabled.load(ordering: .relaxed)
         for slot in 0..<slots {
-            let from = currentGains[slot], to = targetGains[slot]
+            let from = currentGains[slot]
+            let to = Float(bitPattern: targetGainBits[slot].load(ordering: .relaxed))
             currentGains[slot] = to
+            let activeSlot = from != 0 || to != 0
+            guard activeSlot || meterVisible else { continue }
             var peak: Float = 0
             for side in 0..<2 {
-                outputRing.peek(channel: slot * 2 + side, into: scratch, frames: count)
-                var level: Float = 0
-                vDSP_maxmgv(scratch, 1, &level, vDSP_Length(count))
-                peak = max(peak, level)
-                guard from != 0 || to != 0 else { continue }
+                let source = outputRing.readSpan(channel: slot * 2 + side, frames: count, scratch: scratch)
+                if meterVisible {
+                    var level: Float = 0
+                    vDSP_maxmgv(source, 1, &level, vDSP_Length(count))
+                    peak = max(peak, level)
+                }
+                guard activeSlot else { continue }
                 let destination = side == 0 ? mixLeft : mixRight
                 // Ramp the gain across the buffer so fader moves never click.
                 var start = from, step = count > 1 ? (to - from) / Float(count) : 0
-                vDSP_vrampmuladd(scratch, 1, &start, &step, destination, 1, vDSP_Length(count))
+                vDSP_vrampmuladd(source, 1, &start, &step, destination, 1, vDSP_Length(count))
             }
-            meters[slot] = max(meters[slot], peak)
+            if meterVisible && peak > 0 {
+                recordMeterPeak(peak, forSlot: slot)
+            }
         }
-        // Master fade for hold/resume.
-        var m = master
-        for i in 0..<count {
-            m += m < goal ? min(rampStep, goal - m) : -min(rampStep, m - goal)
-            mixLeft[i] *= m
-            mixRight[i] *= m
+        // Master fade for hold/resume (skip per-sample work during steady-state unity playback).
+        if master != goal {
+            var m = master
+            for i in 0..<count {
+                m += m < goal ? min(rampStep, goal - m) : -min(rampStep, m - goal)
+                mixLeft[i] *= m
+                mixRight[i] *= m
+            }
+            master = m
+        } else if master != 1 {
+            var m = master
+            vDSP_vsmul(mixLeft, 1, &m, mixLeft, 1, vDSP_Length(count))
+            vDSP_vsmul(mixRight, 1, &m, mixRight, 1, vDSP_Length(count))
         }
-        master = m
         outputRing.consume(count)
         playedFrames.add(count, ordering: .relaxed)
 
         if count < frames {
+            if count > 0 {
+                // Smooth short fade-out so draining to silence (end-of-track or underrun) never clicks.
+                let fade = min(count, max(1, Int(rate * 0.003)))
+                let start = count - fade
+                let scale = 1 / Float(fade)
+                for i in 0..<fade {
+                    let g = Float(fade - 1 - i) * scale
+                    mixLeft[start + i] *= g
+                    mixRight[start + i] *= g
+                }
+            }
             outputState = .buffering
+            master = 0
             if silentRun == 0 {
                 // Starved while the source is still playing: the model fell behind. Buffer a bit more.
                 underrunCount.add(1, ordering: .relaxed)

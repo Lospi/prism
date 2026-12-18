@@ -368,9 +368,9 @@ final class PrismModel {
         for (slot, name) in engine.stemNames.enumerated() {
             guard let stem = stems.first(where: { $0.id == name }) else { continue }
             let audible = !bypass && (soloing ? stem.soloed : !stem.muted)
-            engine.targetGains[slot] = audible ? Float(stem.level * stem.level) : 0
+            engine.setTargetGain(audible ? Float(stem.level * stem.level) : 0, forSlot: slot)
         }
-        engine.targetGains[engine.stemNames.count] = bypass ? 1 : 0
+        engine.setTargetGain(bypass ? 1 : 0, forSlot: engine.stemNames.count)
     }
 
     #if PROMO

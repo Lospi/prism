@@ -57,6 +57,8 @@ final class MeterHub {
     /// completely so macOS can idle / App Nap.
     func refreshLink() {
         entries.removeAll { $0.view == nil }
+        let visibleView = entries.first(where: { Self.isOnScreen($0.view) })?.view
+        engine?.setMeteringEnabled(visibleView != nil)
         let needsLink = hasSignalSource || levels.contains { $0 > 0 }
         guard needsLink else {
             link?.invalidate()
@@ -80,7 +82,7 @@ final class MeterHub {
         link?.invalidate()
         link = nil
         linkOwner = nil
-        guard let view = entries.first(where: { Self.isOnScreen($0.view) })?.view else {
+        guard let view = visibleView else {
             if !hasSignalSource { levels.removeAll(keepingCapacity: true) }
             return
         }
@@ -123,8 +125,7 @@ final class MeterHub {
         #endif
         if let engine {
             for slot in 0..<slots {
-                let peak = engine.meters[slot]
-                engine.meters[slot] = 0
+                let peak = engine.takeMeterPeak(forSlot: slot)
                 let level = Self.ballistics(peak: peak, level: levels[slot])
                 if level != levels[slot] { changed = true }
                 levels[slot] = level
