@@ -21,9 +21,29 @@ struct AudioSource: Identifiable, Hashable {
         return AudioSource(id: bundleID, name: name, target: .apps([bundleID]), bundleID: bundleID)
     }
 
+    private static var iconCache: [String: NSImage] = [:]
+    private static var menuIconCache: [String: NSImage] = [:]
+
     var icon: NSImage? {
-        guard let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        guard let bundleID else { return nil }
+        if let cached = Self.iconCache[bundleID] { return cached }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let image = NSWorkspace.shared.icon(forFile: url.path)
+        Self.iconCache[bundleID] = image
+        return image
+    }
+
+    var menuIcon: NSImage? {
+        guard let bundleID else { return nil }
+        if let cached = Self.menuIconCache[bundleID] { return cached }
+        guard let full = icon else { return nil }
+        let side: CGFloat = 16
+        let resized = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            full.draw(in: rect)
+            return true
+        }
+        Self.menuIconCache[bundleID] = resized
+        return resized
     }
 
     /// Music apps worth offering even when they're quiet, plus whatever is making sound right now.

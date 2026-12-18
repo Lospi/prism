@@ -1,3 +1,4 @@
+import Accelerate
 import AudioToolbox
 import AVFoundation
 import Foundation
@@ -85,12 +86,14 @@ nonisolated final class NativeAudioGraph {
         left.withUnsafeBufferPointer { lBuf in
             right.withUnsafeBufferPointer { rBuf in
                 let l = lBuf.baseAddress!, r = rBuf.baseAddress!
-                for i in 0..<frames {
-                    let mid = (l[i] + r[i]) * 0.5
-                    wPlane[i] = mid
-                    yPlane[i] = (l[i] - r[i]) * 0.5
-                    xPlane[i] = mid * 0.8660254
-                }
+                let n = vDSP_Length(frames)
+                var half: Float = 0.5
+                var foaXScale: Float = 0.8660254
+                // mid = (l + r) * 0.5, side = (l - r) * 0.5, x = mid * cos(30°)
+                vDSP_vasm(l, 1, r, 1, &half, wPlane, 1, n)
+                vDSP_vsub(r, 1, l, 1, yPlane, 1, n)
+                vDSP_vsmul(yPlane, 1, &half, yPlane, 1, n)
+                vDSP_vsmul(wPlane, 1, &foaXScale, xPlane, 1, n)
             }
         }
         output.frameLength = UInt32(frames)
@@ -107,11 +110,9 @@ nonisolated final class NativeAudioGraph {
               let side = rendered[1].mData?.assumingMemoryBound(to: Float.self) else {
             throw NativeSeparatorFailure(operation: "Apple Audio Mix returned no audio buffers.")
         }
-        for i in 0..<frames {
-            let m = mid[i], s = side[i]
-            vocalsLeft[i] = m + s
-            vocalsRight[i] = m - s
-        }
+        let n = vDSP_Length(frames)
+        vDSP_vadd(mid, 1, side, 1, vocalsLeft, 1, n)
+        vDSP_vsub(side, 1, mid, 1, vocalsRight, 1, n)
     }
 
     private static func open(type: OSType, subtype: OSType) throws -> AudioUnit {
@@ -119,7 +120,7 @@ nonisolated final class NativeAudioGraph {
                                                     componentManufacturer: kAudioUnitManufacturer_Apple,
                                                     componentFlags: 0, componentFlagsMask: 0)
         guard let component = AudioComponentFindNext(nil, &description) else {
-            throw NativeSeparatorFailure(operation: "This macOS build does not expose the Apple Audio Mix graph.")
+            throw NativeSeparatorFailure(operation: "This macOS build does not expose the Apple Audio Mix graph.", isUnsupported: true)
         }
         var unit: AudioUnit?
         try check(AudioComponentInstanceNew(component, &unit), "open")
@@ -144,7 +145,7 @@ nonisolated final class NativeAudioGraph {
     private static func plist(_ ext: String) throws -> [String: Any] {
         let data = try Data(contentsOf: tuning.appendingPathExtension(ext))
         guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            throw NativeSeparatorFailure(operation: "This macOS build has an unsupported Apple Audio Mix configuration.")
+            throw NativeSeparatorFailure(operation: "This macOS build has an unsupported Apple Audio Mix configuration.", isUnsupported: true)
         }
         return plist
     }
@@ -152,7 +153,7 @@ nonisolated final class NativeAudioGraph {
     private static func properties(for node: String) throws -> CFDictionary {
         let boxes = try plist("propstrip")["Boxes"] as? [[String: Any]]
         guard let box = boxes?.first(where: { $0["Name"] as? String == node }) else {
-            throw NativeSeparatorFailure(operation: "An Apple Audio Mix model configuration is missing.")
+            throw NativeSeparatorFailure(operation: "An Apple Audio Mix model configuration is missing.", isUnsupported: true)
         }
         return ["Boxes": [box]] as CFDictionary
     }
@@ -161,7 +162,7 @@ nonisolated final class NativeAudioGraph {
         let strips = try plist("austrip")["strips"] as? [[String: Any]]
         let effects = strips?.first?["effects"] as? [[String: Any]]
         guard let effect = effects?.first(where: { $0["displayname"] as? String == node }) else {
-            throw NativeSeparatorFailure(operation: "An Apple Audio Mix model preset is missing.")
+            throw NativeSeparatorFailure(operation: "An Apple Audio Mix model preset is missing.", isUnsupported: true)
         }
         return ["strips": [["effects": [effect]]]] as CFDictionary
     }

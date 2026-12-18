@@ -224,12 +224,19 @@ final class PrismModel {
     private var tappedProcesses: [AudioObjectID] = []
     private var listeners: [AudioListener] = []
     private var statsTimer: Timer?
+    private var statsTimerInterval: TimeInterval = 0
+    private var idleStatsSince: Date?
     private var silentSince: ContinuousClock.Instant?
+    private var visiblePanels = 0
     /// Rebuilds the tap if the output device's sample rate changes under it (AirPods switching to a call).
     private var rateListener: AudioListener?
     private var outputNominalRate = 0.0
     /// Coalesces rapid Core Audio route/process notifications so device switches don't rebuild twice.
     private var rebuildTask: Task<Void, Never>?
+    /// Releases idle MLX model weights after Prism stays off for a while so unified RAM returns to macOS.
+    private var idleUnloadTask: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private static let idleUnloadDelay: Duration = .seconds(300)
 
     var isOn: Bool { status != .off }
     var isFailed: Bool {
@@ -239,44 +246,95 @@ final class PrismModel {
         }
     }
 
+    private static var unsupportedNativeKey: String {
+        "unsupportedNativeModels.\(ProcessInfo.processInfo.operatingSystemVersionString)"
+    }
+
     init() {
+        let available = AudioSource.available()
         if let saved = UserDefaults.standard.string(forKey: "source"),
-           let match = AudioSource.available().first(where: { $0.id == saved }) ?? (saved == "system" ? .system : nil) {
+           let match = available.first(where: { $0.id == saved }) ?? (saved == "system" ? .system : nil) {
             source = match
         }
+        var initialSources = available
+        if !initialSources.contains(source), source != .system { initialSources.insert(source, at: 0) }
+        sources = initialSources
+
         nowPlaying.bundleID = source.bundleID
         nowPlaying.onEvent = { [weak self] event in self?.handle(event) }
         nowPlaying.refresh()
-        refreshSources()
+        perf.onObservationChanged = { [weak self] in self?.updateStatsTimerCadence() }
+
+        // Assume native models with present system assets are usable until proven otherwise,
+        // avoiding AudioUnit instantiation on every app launch.
+        let unsupported = Set(UserDefaults.standard.stringArray(forKey: Self.unsupportedNativeKey) ?? [])
+        availableNativeModels = Set(SeparationModel.allCases.filter {
+            $0.isNative && $0.hasNativeAssets && !unsupported.contains($0.rawValue)
+        })
 
         if let saved = UserDefaults.standard.string(forKey: "separationModel"),
            let model = SeparationModel(rawValue: saved),
-           model.hasNativeAssets || model == .instHQ3 {
+           availableModels.contains(model) {
             separationModel = model
             stems = stemCatalogue
         }
 
-        for model in SeparationModel.allCases where model.isNative && model.hasNativeAssets {
-            probeNativeModel(model)
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.handleMemoryPressure() }
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
+    }
+
+    private func handleMemoryPressure() {
+        if (!isOn && engine == nil) || usesNativeModel {
+            unloadPreparedModel()
+        } else if let engine, !engine.stats.playing {
+            prepared?.separator.releaseCache()
         }
     }
 
-    private func probeNativeModel(_ model: SeparationModel) {
-        Task { [weak self] in
-            do {
-                _ = try await model.prepareNativeSeparator()
-                guard let self else { return }
-                availableNativeModels.insert(model)
-                if separationModel == model, status == .loading { rebuild() }
-            } catch {
-                guard let self, separationModel == model else { return }
-                let wasOn = isOn
-                turnOff()
-                separationModel = .roformer
-                stems = stemCatalogue
-                UserDefaults.standard.set(separationModel.rawValue, forKey: "separationModel")
-                if wasOn { status = .failed(error.localizedDescription) }
-            }
+    private func scheduleIdleModelUnload() {
+        idleUnloadTask?.cancel()
+        guard prepared != nil else { return }
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.idleUnloadDelay)
+            guard !Task.isCancelled, let self else { return }
+            guard (!self.isOn && self.engine == nil) || self.usesNativeModel else { return }
+            self.unloadPreparedModel()
+        }
+    }
+
+    private func cancelIdleModelUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+    }
+
+    private func unloadPreparedModel() {
+        cancelIdleModelUnload()
+        guard prepared != nil else { return }
+        prepared = nil
+        Memory.clearCache()
+    }
+
+    private func handleNativePreparationFailure(_ model: SeparationModel, error: any Error) {
+        if (error as? NativeSeparatorFailure)?.isUnsupported == true {
+            availableNativeModels.remove(model)
+            var unsupported = Set(UserDefaults.standard.stringArray(forKey: Self.unsupportedNativeKey) ?? [])
+            unsupported.insert(model.rawValue)
+            UserDefaults.standard.set(Array(unsupported), forKey: Self.unsupportedNativeKey)
+            guard separationModel == model else { return }
+            let wasOn = isOn
+            turnOff()
+            separationModel = .roformer
+            stems = stemCatalogue
+            UserDefaults.standard.set(separationModel.rawValue, forKey: "separationModel")
+            if wasOn { status = .failed(error.localizedDescription) }
+        } else {
+            // Preserve transient errors as retryable without permanently hiding the model.
+            stopStatsTimer()
+            status = .failed(error.localizedDescription)
         }
     }
 
@@ -286,7 +344,12 @@ final class PrismModel {
         let preset = activePreset
         if isOn { turnOff() }
         separationModel = model
-        if !model.isNative, prepared?.model != model { prepared = nil }
+        if !model.isNative, prepared?.model != model {
+            prepared = nil
+            Memory.clearCache()
+        } else if model.isNative, prepared != nil {
+            scheduleIdleModelUnload()
+        }
         UserDefaults.standard.set(model.rawValue, forKey: "separationModel")
         stems = stemCatalogue
         bypass = false
@@ -352,9 +415,9 @@ final class PrismModel {
         for (slot, name) in engine.stemNames.enumerated() {
             guard let stem = stems.first(where: { $0.id == name }) else { continue }
             let audible = !bypass && (soloing ? stem.soloed : !stem.muted)
-            engine.targetGains[slot] = audible ? Float(stem.level * stem.level) : 0
+            engine.setTargetGain(audible ? Float(stem.level * stem.level) : 0, forSlot: slot)
         }
-        engine.targetGains[engine.stemNames.count] = bypass ? 1 : 0
+        engine.setTargetGain(bypass ? 1 : 0, forSlot: engine.stemNames.count)
     }
 
     #if PROMO
@@ -374,6 +437,15 @@ final class PrismModel {
     }
 
     // MARK: Sources
+
+    func panelDidAppear() {
+        visiblePanels += 1
+        refreshSources()
+    }
+
+    func panelDidDisappear() {
+        visiblePanels = max(0, visiblePanels - 1)
+    }
 
     func refreshSources() {
         var list = AudioSource.available()
@@ -408,6 +480,7 @@ final class PrismModel {
     func turnOn() {
         if isFailed { turnOff() }   // a retry starts from a clean slate
         guard status == .off else { return }
+        if !usesNativeModel { cancelIdleModelUnload() }
         UserDefaults.standard.set(true, forKey: "on")
         if usesNativeModel || separator != nil {
             // The MLX model stays loaded while Prism is off, so turning back on is instant.
@@ -562,12 +635,14 @@ final class PrismModel {
         if model == .instHQ3 {
             try ModelLocation.validateHQ3(at: ModelLocation.hq3)
             try Task.checkCancellation()
-            separator = try InstHQ3ChunkSeparator(weights: ModelLocation.hq3)
+            // ConvTDFNet predicts the complex spectrum directly (not a mask), so float16
+            // adds an audible signal-independent quantization floor (~-55 dBFS) on quiet audio.
+            separator = try InstHQ3ChunkSeparator(weights: ModelLocation.hq3, precision: .float32)
         } else {
             separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
         }
-        // Leave room to reuse a chunk of GPU buffers while returning unused memory to the system.
-        Memory.cacheLimit = 1_600_000_000
+        // Scale buffer cache limit to the model so small models don't pin excess unified memory.
+        Memory.cacheLimit = model == .instHQ3 ? 1_000_000_000 : 1_400_000_000
         let silence = [Float](repeating: 1e-4, count: plan.context)
         let emitEnd = plan.context - plan.lookahead
         let wanted = (emitEnd - plan.step - plan.crossfade) ..< emitEnd
@@ -589,23 +664,24 @@ final class PrismModel {
         perf.end()
         engine?.stop()
         engine = nil
+        MeterHub.shared.engine = nil
         listeners = []
         rateListener = nil
-        statsTimer?.invalidate()
-        statsTimer = nil
+        stopStatsTimer()
         stats = nil
         tappedProcesses = []
         noAudioInput = false
         silentSince = nil
         status = .off
         UserDefaults.standard.set(false, forKey: "on")
-        // Keep the model for a quick restart, but give its GPU buffers back.
-        separator?.releaseCache()
+        // Keep the model briefly for a quick restart, give its GPU buffers back immediately,
+        // and unload its weights after prolonged idle.
+        prepared?.separator.releaseCache()
+        scheduleIdleModelUnload()
     }
 
     /// Rebuilds the tap when the output device or the source's processes change.
     private func startListening() {
-        statsTimer?.invalidate()
         let system = AudioObjectID(kAudioObjectSystemObject)
         listeners = [
             AudioObjects.listen(system, kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in
@@ -615,33 +691,66 @@ final class PrismModel {
                 MainActor.assumeIsolated { self?.processesChanged() }
             },
         ]
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+    }
+
+    private func setStatsTimer(interval: TimeInterval, tolerance: TimeInterval) {
+        guard engine != nil else { return }
+        guard statsTimer == nil || statsTimerInterval != interval else { return }
+        statsTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateStats() }
         }
+        timer.tolerance = tolerance
         // Keep sampling while AppKit tracks a fader drag or an open menu.
         RunLoop.main.add(timer, forMode: .common)
         statsTimer = timer
+        statsTimerInterval = interval
+    }
+
+    private func stopStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+        statsTimerInterval = 0
+        idleStatsSince = nil
+    }
+
+    private func updateStatsTimerCadence() {
+        guard isOn, engine != nil else { return }
+        if perf.isObserved {
+            idleStatsSince = nil
+            setStatsTimer(interval: 0.5, tolerance: 0.15)
+        }
     }
 
     private func processesChanged() {
-        refreshSources()
+        if visiblePanels > 0 { refreshSources() }
         guard isOn, source.target != .system else { return }
-        if ProcessTap.processes(for: source.target) != tappedProcesses { scheduleRebuild() }
+        // Debounce first so bursts of HAL process notifications don't repeatedly enumerate processes on MainActor.
+        scheduleRebuild()
     }
 
     /// Coalesces bursts of route, sample-rate and process notifications (e.g. AirPods connecting).
     private func scheduleRebuild() {
-        guard isOn else { return }
+        guard isOn, !isFailed else { return }
         rebuildTask?.cancel()
         rebuildTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, isOn, !isFailed else { return }
             rebuildTask = nil
             if let engine {
                 let device = AudioObjects.defaultOutputDevice
                 if device == engine.outputDeviceID,
                    AudioObjects.sampleRate(device) == outputNominalRate,
                    Set(ProcessTap.processes(for: source.target)) == Set(tappedProcesses) {
+                    return
+                }
+            } else if source.target != .system {
+                let current = ProcessTap.processes(for: source.target)
+                if preparationTask != nil {
+                    // Keep in-flight native preparation running if target processes didn't change;
+                    // otherwise fall through to rebuild() to cancel stale prep or switch to waiting.
+                    if Set(current) == Set(tappedProcesses) { return }
+                } else if current.isEmpty {
                     return
                 }
             }
@@ -652,12 +761,14 @@ final class PrismModel {
     private func rebuild() {
         rebuildTask?.cancel()
         rebuildTask = nil
-        guard isOn, usesNativeModel ? availableNativeModels.contains(separationModel) && !isFailed : separator != nil else { return }
+        guard isOn, !isFailed, usesNativeModel ? availableNativeModels.contains(separationModel) : separator != nil else { return }
         preparationTask?.cancel()
         preparationTask = nil
+        stopStatsTimer()
         perf.end()
         engine?.stop()
         engine = nil
+        MeterHub.shared.engine = nil
         rateListener = nil
         noAudioInput = false
         silentSince = nil
@@ -677,7 +788,7 @@ final class PrismModel {
                     startEngine(backend: .native(prepared), processes: processes)
                 } catch {
                     guard !Task.isCancelled else { return }
-                    status = .failed(error.localizedDescription)
+                    handleNativePreparationFailure(targetModel, error: error)
                 }
             }
         } else if let separator {
@@ -691,6 +802,12 @@ final class PrismModel {
             let engine = LiveEngine(tap: tap, backend: backend)
             self.engine = engine
             engine.silenceOutput = debugSilent
+            engine.onFailure = { [weak self, weak engine] message in
+                Task { @MainActor [weak self, weak engine] in
+                    guard let self, let engine, self.engine === engine else { return }
+                    self.handleEngineFailure(message)
+                }
+            }
             MeterHub.shared.engine = engine
             applyGains()
             if nowPlaying.supportsTransport { engine.setHold(!nowPlaying.isPlaying && nowPlaying.track != nil) }
@@ -702,12 +819,25 @@ final class PrismModel {
             status = .live
             perf.begin(mode: mode, engine: engine, source: source.name)
             perf.event("start", "\(source.name) → \(engine.outputDeviceName) at \(Int(engine.sampleRate)) Hz")
+            idleStatsSince = nil
+            setStatsTimer(interval: 0.5, tolerance: 0.15)
         } catch {
+            stopStatsTimer()
             engine = nil
+            MeterHub.shared.engine = nil
             settingUp = false
             status = (error as? ProcessTap.CaptureError) == .permissionDenied
                 ? .capturePermissionDenied : .failed(error.localizedDescription)
         }
+    }
+
+    private func handleEngineFailure(_ message: String) {
+        stopStatsTimer()
+        engine?.stop()
+        engine = nil
+        MeterHub.shared.engine = nil
+        perf.end()
+        status = .failed(message)
     }
 
     private func handle(_ event: NowPlaying.Event) {
@@ -716,18 +846,24 @@ final class PrismModel {
         perf.event(String(describing: event), nowPlaying.track.map { "\($0.title) — \($0.artist)" } ?? "")
         switch event {
         case .paused: engine.setHold(true)
-        case .resumed: engine.setHold(false)
-        case .jumped: engine.flush()
+        case .resumed:
+            engine.setHold(false)
+            idleStatsSince = nil
+            setStatsTimer(interval: 0.5, tolerance: 0.15)
+        case .jumped:
+            engine.flush()
+            idleStatsSince = nil
+            setStatsTimer(interval: 0.5, tolerance: 0.15)
         }
     }
 
     private func updateStats() {
-        guard let engine else { return }
+        guard let engine else {
+            stopStatsTimer()
+            return
+        }
         if let message = engine.failureMessage {
-            engine.stop()
-            self.engine = nil
-            perf.end()
-            status = .failed(message)
+            handleEngineFailure(message)
             return
         }
         let latest = engine.stats
@@ -739,6 +875,20 @@ final class PrismModel {
                 prismLog.notice("output \(latest.playing ? "playing" : "stopped", privacy: .public), input \(latest.receivingAudio ? "sound" : "silent", privacy: .public), latency \(latest.latency), chunk \(latest.chunkMilliseconds) ms, load \(latest.load), underruns \(latest.underruns)")
             }
             stats = latest
+        }
+        // Slow stats polling while held, paused, or silent with the Performance window closed,
+        // and restore 0.5 s cadence immediately when audio or observation resumes.
+        let active = (!latest.held && (latest.playing || latest.receivingAudio)) || perf.isObserved
+        if active {
+            idleStatsSince = nil
+            setStatsTimer(interval: 0.5, tolerance: 0.15)
+        } else {
+            let now = Date()
+            let idleStart = idleStatsSince ?? now
+            idleStatsSince = idleStart
+            if now.timeIntervalSince(idleStart) >= 3 {
+                setStatsTimer(interval: 2.0, tolerance: 0.5)
+            }
         }
         // Core Audio can deliver silence even when permission is denied. Only show
         // recovery guidance when there's reason to expect audio from the source.

@@ -190,6 +190,121 @@ import Testing
         }
     }
 
+    nonisolated static let hq3Weights = env["STEM_HQ3_SAFETENSORS"].map(URL.init(fileURLWithPath:))
+
+    @Test(.enabled(if: hq3Weights != nil), .timeLimit(.minutes(3)))
+    func instHQ3ReconstructsDryAndMatchesFullISTFT() throws {
+        let count = Int(1.46 * 44_100)
+        let step = Int(0.30 * 44_100)
+        let lookahead = Int(0.08 * 44_100)
+        let xfade = Int(0.03 * 44_100)
+        let emitEnd = count - lookahead
+        let wanted = (emitEnd - step - xfade)..<emitEnd
+        var left = [Float](repeating: 0, count: count)
+        var right = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let t = Float(i) / 44_100
+            left[i] = 0.45 * sin(2 * .pi * 110 * t) + 0.3 * sin(2 * .pi * 440 * t) + 0.2 * sin(2 * .pi * 1760 * t)
+            right[i] = 0.45 * sin(2 * .pi * 110 * t) + 0.3 * sin(2 * .pi * 554.37 * t) + 0.2 * sin(2 * .pi * 2217.46 * t)
+        }
+
+        let separator = try InstHQ3ChunkSeparator(weights: Self.hq3Weights!, precision: .float32)
+        let partial = left.withUnsafeBufferPointer { l in
+            right.withUnsafeBufferPointer { r in
+                separator.separate(left: l.baseAddress!, right: r.baseAddress!, count: count, output: wanted, partialISTFT: true)
+            }
+        }
+        let full = left.withUnsafeBufferPointer { l in
+            right.withUnsafeBufferPointer { r in
+                separator.separate(left: l.baseAddress!, right: r.baseAddress!, count: count, output: wanted, partialISTFT: false)
+            }
+        }
+        #expect(separator.failures == 0)
+        let allFinite = partial.allSatisfy(\.isFinite) && full.allSatisfy(\.isFinite)
+        #expect(allFinite)
+        let n = wanted.count
+        var reconErr: Float = 0
+        var istftErr: Float = 0
+        for i in 0..<n {
+            reconErr = max(reconErr, abs((partial[i] + partial[2 * n + i]) - left[wanted.lowerBound + i]))
+            reconErr = max(reconErr, abs((partial[n + i] + partial[3 * n + i]) - right[wanted.lowerBound + i]))
+            istftErr = max(istftErr, abs(partial[2 * n + i] - full[2 * n + i]))
+            istftErr = max(istftErr, abs(partial[3 * n + i] - full[3 * n + i]))
+        }
+        #expect(reconErr < 1e-5, "vocals + backing diverged from dry: \(reconErr)")
+        #expect(istftErr < 1e-5, "partial ISTFT diverged from full ISTFT: \(istftErr)")
+    }
+
+    @Test(.enabled(if: hq3Weights != nil), .timeLimit(.minutes(3)))
+    func instHQ3EliminatesSilenceAndLowVolumeNoiseFloor() throws {
+        let count = Int(1.46 * 44_100)
+        let step = Int(0.30 * 44_100)
+        let lookahead = Int(0.08 * 44_100)
+        let xfade = Int(0.03 * 44_100)
+        let emitEnd = count - lookahead
+        let wanted = (emitEnd - step - xfade)..<emitEnd
+        let n = wanted.count
+        let separator = try InstHQ3ChunkSeparator(weights: Self.hq3Weights!, precision: .float32)
+
+        // 1. Pure digital silence must bypass inference and emit exact zeros (no -50 dBFS bias noise).
+        let zeros = [Float](repeating: 0, count: count)
+        let silentOut = zeros.withUnsafeBufferPointer { z in
+            separator.separate(left: z.baseAddress!, right: z.baseAddress!, count: count, output: wanted)
+        }
+        let silentPeak = silentOut.reduce(Float(0)) { max($0, abs($1)) }
+        #expect(silentPeak == 0, "zero-input output had non-zero noise: \(silentPeak)")
+
+        // 2. Quiet-input scaling (-34 dB, -46 dB, -60 dB) must track the scaled reference cleanly.
+        var left = [Float](repeating: 0, count: count)
+        var right = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let t = Float(i) / 44_100
+            left[i] = 0.45 * sin(2 * .pi * 110 * t) + 0.3 * sin(2 * .pi * 440 * t) + 0.2 * sin(2 * .pi * 1760 * t)
+            right[i] = 0.45 * sin(2 * .pi * 110 * t) + 0.3 * sin(2 * .pi * 554.37 * t) + 0.2 * sin(2 * .pi * 2217.46 * t)
+        }
+        let ref = left.withUnsafeBufferPointer { l in
+            right.withUnsafeBufferPointer { r in
+                separator.separate(left: l.baseAddress!, right: r.baseAddress!, count: count, output: wanted)
+            }
+        }
+        for (scale, minSDR): (Float, Double) in [(0.02, 50.0), (0.005, 50.0), (0.001, 50.0)] {
+            let qLeft = left.map { $0 * scale }
+            let qRight = right.map { $0 * scale }
+            let quiet = qLeft.withUnsafeBufferPointer { l in
+                qRight.withUnsafeBufferPointer { r in
+                    separator.separate(left: l.baseAddress!, right: r.baseAddress!, count: count, output: wanted)
+                }
+            }
+            let refVocals = [Array(ref[0..<n]).map { $0 * scale }, Array(ref[n..<(2 * n)]).map { $0 * scale }]
+            let refBacking = [Array(ref[(2 * n)..<(3 * n)]).map { $0 * scale }, Array(ref[(3 * n)..<(4 * n)]).map { $0 * scale }]
+            let estVocals = [Array(quiet[0..<n]), Array(quiet[n..<(2 * n)])]
+            let estBacking = [Array(quiet[(2 * n)..<(3 * n)]), Array(quiet[(3 * n)..<(4 * n)])]
+            let vocalSDR = Self.sdr(reference: refVocals, estimate: estVocals)
+            let backingSDR = Self.sdr(reference: refBacking, estimate: estBacking)
+            print("  HQ3 quiet scale=\(scale): vocalsSDR=\(String(format: "%.1f", vocalSDR)) dB backingSDR=\(String(format: "%.1f", backingSDR)) dB")
+            #expect(vocalSDR > minSDR, "quiet scale \(scale) vocals SDR too low: \(vocalSDR)")
+            #expect(backingSDR > minSDR, "quiet scale \(scale) backing SDR too low: \(backingSDR)")
+        }
+
+        // 3. Silent output window inside a loud 1.46 s context window must suppress ConvTDFNet's bias burst.
+        var gapLeft = [Float](repeating: 0, count: count)
+        var gapRight = [Float](repeating: 0, count: count)
+        let loudEnd = Int(0.8 * 44_100)
+        for i in 0..<loudEnd {
+            let t = Float(i) / 44_100
+            gapLeft[i] = 0.7 * sin(2 * .pi * 220 * t)
+            gapRight[i] = 0.7 * sin(2 * .pi * 330 * t)
+        }
+        let gapOut = gapLeft.withUnsafeBufferPointer { l in
+            gapRight.withUnsafeBufferPointer { r in
+                separator.separate(left: l.baseAddress!, right: r.baseAddress!, count: count, output: wanted)
+            }
+        }
+        let gapPeak = gapOut.reduce(Float(0)) { max($0, abs($1)) }
+        #expect(gapPeak < 1e-6, "silent gap inside loud context leaked bias noise: \(gapPeak)")
+        #expect(separator.failures == 0)
+    }
+
     // MARK: Helpers
 
     static func read(_ url: URL) throws -> [[Float]] {

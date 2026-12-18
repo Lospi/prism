@@ -7,28 +7,20 @@ struct PerformanceView: View {
     let model: PrismModel
     private var perf: PerfRecorder { model.perf }
 
-    /// The last few minutes, so the charts stay readable.
-    private var window: (chunks: [PerfRecorder.Chunk], samples: [PerfRecorder.SystemSample]) {
-        let chunks = Array(perf.chunks.suffix(90))
-        let start = chunks.first?.time ?? Date().addingTimeInterval(-180)
-        return (chunks, perf.samples.filter { $0.time >= start })
-    }
-
     var body: some View {
-        let window = self.window
-        let analysis = PerfAnalysis(chunks: perf.chunks, samples: perf.samples, events: perf.events)
+        let snapshot = perf.snapshot
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let analysis {
+                if let analysis = snapshot.analysis {
                     Metrics(analysis: analysis)
                     Section(title: "Chunk time", caption: "Each bar is one model step; it has to finish inside the step (dashed) to keep up.") {
-                        ChunkChart(chunks: window.chunks)
+                        ChunkChart(chunks: snapshot.windowChunks)
                     }
                     Section(title: "Closest calls", caption: "Separated audio still queued when each chunk landed. At zero you hear a gap.") {
-                        HeadroomChart(chunks: window.chunks)
+                        HeadroomChart(chunks: snapshot.windowChunks)
                     }
                     Section(title: "GPU", caption: "The whole GPU's utilisation, and the part of it that is Prism.") {
-                        GPUChart(samples: window.samples)
+                        GPUChart(samples: snapshot.windowSamples)
                     }
                     Section(title: "Findings", caption: nil) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -53,6 +45,8 @@ struct PerformanceView: View {
             .padding(20)
         }
         .frame(minWidth: 560, idealWidth: 620, minHeight: 520, idealHeight: 760)
+        .onAppear { perf.addViewer() }
+        .onDisappear { perf.removeViewer() }
     }
 }
 

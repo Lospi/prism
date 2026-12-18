@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import StemSeparation
+import Synchronization
 
 /// Watches how hard live separation is working and why it falls behind.
 ///
@@ -86,20 +87,186 @@ final class PerfRecorder {
         var detail: String
     }
 
-    private(set) var chunks: [Chunk] = []
-    private(set) var samples: [SystemSample] = []
-    private(set) var events: [Event] = []
+    struct Snapshot {
+        var analysis: PerfAnalysis?
+        var windowChunks: [Chunk]
+        var windowSamples: [SystemSample]
+    }
+
+    @ObservationIgnored private(set) var chunks: [Chunk] = []
+    @ObservationIgnored private(set) var samples: [SystemSample] = []
+    @ObservationIgnored private(set) var events: [Event] = []
+    private(set) var snapshot = Snapshot(analysis: nil, windowChunks: [], windowSamples: [])
     private(set) var fileURL: URL?
 
     @ObservationIgnored private var nextID = 0
-    @ObservationIgnored private var lastSampleTime = Date()
-    @ObservationIgnored private var lastCPU = PerfRecorder.cpuSeconds()
+    @ObservationIgnored private var samplingEpoch = 0
+    @ObservationIgnored private var activeViewers = 0
+    @ObservationIgnored private var lastGPUMonotonic = ContinuousClock.now
+    @ObservationIgnored private var lastSampleMonotonic: ContinuousClock.Instant?
+    @ObservationIgnored private var lastCPU: Double?
     @ObservationIgnored private var lastCumulativeGPU = 0.0
     @ObservationIgnored private var lastUnderruns = 0
     @ObservationIgnored private var lastOverloads = 0
-    @ObservationIgnored private var lastGPUTimes: [String: UInt64] = [:]
-    @ObservationIgnored private var lastGPUTimesAt = Date.distantPast
+    @ObservationIgnored private var pendingCallback: LiveEngine.CallbackReport?
+    @ObservationIgnored private let sampler = SystemSampler()
     @ObservationIgnored private let writer = LogWriter()
+
+    /// True while the Performance window is visible and observing live samples.
+    var isObserved: Bool { activeViewers > 0 }
+    @ObservationIgnored var onObservationChanged: (() -> Void)?
+    func addViewer() {
+        let wasObserved = isObserved
+        activeViewers += 1
+        refreshSnapshot()
+        if !wasObserved { onObservationChanged?() }
+    }
+    func removeViewer() {
+        let wasObserved = isObserved
+        activeViewers = max(0, activeViewers - 1)
+        if wasObserved && !isObserved { onObservationChanged?() }
+    }
+
+    private func refreshSnapshot() {
+        guard isObserved else { return }
+        let windowChunks = Array(chunks.suffix(90))
+        let start = windowChunks.first?.time ?? Date().addingTimeInterval(-180)
+        let windowSamples = samples.filter { $0.time >= start }
+        let analysis = PerfAnalysis(chunks: chunks, samples: samples, events: events)
+        snapshot = Snapshot(analysis: analysis, windowChunks: windowChunks, windowSamples: windowSamples)
+    }
+
+    /// Runs IOKit GPU queries and process readings off the MainActor and caches `IOAccelerator`
+    /// handles across ticks so we avoid repeated Mach service matching.
+    private nonisolated final class SystemSampler: @unchecked Sendable {
+        struct Reading: Sendable {
+            let sampledAt: ContinuousClock.Instant
+            let gpuDevice: Double?
+            let gpuApps: [String: Double]?
+            let thermal: String
+            let lowPower: Bool
+            let load: Double
+            let cpu: Double
+        }
+
+        private let queue = DispatchQueue(label: "com.mattfalconer.Prism.perfsampler", qos: .utility)
+        private let inFlight = Atomic<Bool>(false)
+        private var accelerators: [io_service_t] = []
+        private var lastGPUTimes: [String: UInt64] = [:]
+        private var lastGPUTimesAt: ContinuousClock.Instant?
+
+        deinit {
+            for service in accelerators { IOObjectRelease(service) }
+        }
+
+        func reset() {
+            queue.async { [self] in
+                lastGPUTimes = [:]
+                lastGPUTimesAt = nil
+            }
+        }
+
+        /// Captures one system sample on the utility queue. Returns false if a prior sample is still in flight.
+        @discardableResult
+        func sample(includeApps: Bool, completion: @escaping @Sendable (Reading) -> Void) -> Bool {
+            guard !inFlight.exchange(true, ordering: .acquiring) else { return false }
+            queue.async { [self] in
+                defer { inFlight.store(false, ordering: .releasing) }
+                let monotonicNow = ContinuousClock.now
+                let gpuDevice = readGPUUtilization()
+                var gpuApps: [String: Double]?
+                if includeApps {
+                    let elapsed = lastGPUTimesAt.map { (monotonicNow - $0).seconds }
+                    if elapsed == nil || elapsed! >= 5 {
+                        let times = readGPUTimeByApp()
+                        if let elapsed, elapsed >= 5, elapsed < 30 {
+                            var shares: [String: Double] = [:]
+                            for (app, time) in times where app != "Prism" {
+                                // Ignore decreasing counters when a GPU client restarts.
+                                if let previous = lastGPUTimes[app], time >= previous {
+                                    let share = Double(time - previous) / 1e9 / elapsed
+                                    if share > 0.01 { shares[app] = min(share, 1) }
+                                }
+                            }
+                            gpuApps = shares
+                        }
+                        lastGPUTimes = times
+                        lastGPUTimesAt = monotonicNow
+                    }
+                }
+                let cpuSampledAt = ContinuousClock.now
+                let reading = Reading(
+                    sampledAt: cpuSampledAt,
+                    gpuDevice: gpuDevice,
+                    gpuApps: gpuApps,
+                    thermal: PerfRecorder.thermalName,
+                    lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                    load: PerfRecorder.loadAverage,
+                    cpu: PerfRecorder.cpuSeconds()
+                )
+                completion(reading)
+            }
+            return true
+        }
+
+        private func ensureAccelerators() {
+            guard accelerators.isEmpty else { return }
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else {
+                return
+            }
+            defer { IOObjectRelease(iterator) }
+            while case let service = IOIteratorNext(iterator), service != 0 {
+                accelerators.append(service)
+            }
+        }
+
+        private func resetAccelerators() {
+            for service in accelerators { IOObjectRelease(service) }
+            accelerators.removeAll(keepingCapacity: true)
+        }
+
+        private func readGPUUtilization() -> Double? {
+            ensureAccelerators()
+            var result: Double?
+            var failed = false
+            for service in accelerators {
+                guard let property = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0),
+                      let statistics = property.takeRetainedValue() as? [String: Any],
+                      let utilisation = (statistics["Device Utilization %"] as? NSNumber)?.doubleValue else {
+                    failed = true
+                    continue
+                }
+                result = max(result ?? 0, utilisation / 100)
+            }
+            if result == nil, failed, !accelerators.isEmpty {
+                resetAccelerators()
+            }
+            return result
+        }
+
+        private func readGPUTimeByApp() -> [String: UInt64] {
+            ensureAccelerators()
+            var result: [String: UInt64] = [:]
+            for accelerator in accelerators {
+                var clients: io_iterator_t = 0
+                guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == KERN_SUCCESS else { continue }
+                defer { IOObjectRelease(clients) }
+                while case let client = IOIteratorNext(clients), client != 0 {
+                    defer { IOObjectRelease(client) }
+                    guard let creator = IORegistryEntryCreateCFProperty(client, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?
+                            .takeRetainedValue() as? String,
+                          let usage = IORegistryEntryCreateCFProperty(client, "AppUsage" as CFString, kCFAllocatorDefault, 0)?
+                            .takeRetainedValue() as? [[String: Any]] else { continue }
+                    // "pid 123, Name"
+                    let name = creator.split(separator: ",", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? creator
+                    let time = usage.compactMap { ($0["accumulatedGPUTime"] as? NSNumber)?.uint64Value }.reduce(0, +)
+                    result[name, default: 0] += time
+                }
+            }
+            return result
+        }
+    }
     /// Serialises JSON-lines file I/O off the MainActor and defers creating the file until a session
     /// actually produces data, so transient route-change rebuilds don't leave empty logs behind.
     private nonisolated final class LogWriter: @unchecked Sendable {
@@ -115,21 +282,25 @@ final class PerfRecorder {
         private var handle: FileHandle?
         private var pendingHeader: [Data] = []
         private var bytesWritten = 0
+        private let limitReached = Atomic<Bool>(false)
         private static let maxBytes = 50_000_000
 
         func start(url: URL, session: Session) {
+            limitReached.store(false, ordering: .relaxed)
             queue.async { [self] in
                 try? handle?.close()
                 handle = nil
                 self.url = url
                 pendingHeader = line(for: session).map { [$0] } ?? []
                 bytesWritten = 0
+                limitReached.store(false, ordering: .relaxed)
             }
         }
 
         func write<T: Encodable & Sendable>(_ value: T, activate: Bool) {
+            guard !limitReached.load(ordering: .relaxed) else { return }
             queue.async { [self] in
-                guard let url, let data = line(for: value) else { return }
+                guard !limitReached.load(ordering: .relaxed), let url, let data = line(for: value) else { return }
                 if handle == nil {
                     if !activate {
                         pendingHeader.append(data)
@@ -153,6 +324,7 @@ final class PerfRecorder {
                 url = nil
                 pendingHeader.removeAll(keepingCapacity: false)
                 bytesWritten = 0
+                limitReached.store(false, ordering: .relaxed)
             }
         }
 
@@ -163,9 +335,15 @@ final class PerfRecorder {
         }
 
         private func appendLocked(_ data: Data) {
-            guard let handle, bytesWritten < Self.maxBytes else { return }
+            guard let handle, bytesWritten < Self.maxBytes else {
+                limitReached.store(true, ordering: .relaxed)
+                return
+            }
             try? handle.write(contentsOf: data)
             bytesWritten += data.count
+            if bytesWritten >= Self.maxBytes {
+                limitReached.store(true, ordering: .relaxed)
+            }
         }
     }
 
@@ -176,14 +354,19 @@ final class PerfRecorder {
     /// Opens a new log for a session on `engine`.
     func begin(mode: LatencyMode, engine: LiveEngine, source: String) {
         end()
+        samplingEpoch += 1
         lastUnderruns = 0
         lastOverloads = 0
-        lastSampleTime = Date()
-        lastCPU = Self.cpuSeconds()
+        lastGPUMonotonic = ContinuousClock.now
+        lastSampleMonotonic = nil
+        lastCPU = nil
         lastCumulativeGPU = engine.cumulativeGPUSeconds
+        pendingCallback = nil
+        sampler.reset()
         chunks = []
         samples = []
         events = []
+        snapshot = Snapshot(analysis: nil, windowChunks: [], windowSamples: [])
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let stamp = formatter.string(from: Date())
@@ -204,6 +387,11 @@ final class PerfRecorder {
     }
 
     func end() {
+        samplingEpoch += 1
+        lastSampleMonotonic = nil
+        lastCPU = nil
+        pendingCallback = nil
+        sampler.reset()
         writer.end()
     }
 
@@ -213,13 +401,12 @@ final class PerfRecorder {
         events.append(event)
         if events.count > 200 { events.removeFirst(events.count - 200) }
         writer.write(event, activate: name != "start")
+        refreshSnapshot()
     }
 
-    /// Collects the engine's chunk records and one system sample.
+    /// Collects the engine's chunk records and schedules one off-main-thread system sample when active.
     func tick(engine: LiveEngine, stats: LiveEngine.Stats, mode: LatencyMode) {
         let now = Date()
-        let interval = max(now.timeIntervalSince(lastSampleTime), 0.05)
-        lastSampleTime = now
         let step = engine.stepSeconds
 
         let drained = engine.drainChunkRecords()
@@ -263,47 +450,89 @@ final class PerfRecorder {
         }
         lastUnderruns = stats.underruns
 
-        let cpu = Self.cpuSeconds()
-        let cumulativeGPU = engine.cumulativeGPUSeconds
-        let gpuPrism = min(max((cumulativeGPU - lastCumulativeGPU) / interval, 0), 1)
-        lastCumulativeGPU = cumulativeGPU
-
-        let callback = engine.drainCallbackReport()
-        if callback.overloads > lastOverloads {
+        let latestCallback = engine.drainCallbackReport()
+        if latestCallback.overloads > lastOverloads {
             event("overload", String(format: "audio glitch: slowest callback %.1f ms (%.1f ms CPU) of %.1f ms",
-                                     callback.peak * 1000, callback.peakCPU * 1000, Double(callback.frames) / engine.sampleRate * 1000))
+                                     latestCallback.peak * 1000, latestCallback.peakCPU * 1000,
+                                     Double(latestCallback.frames) / engine.sampleRate * 1000))
         }
-        lastOverloads = callback.overloads
+        lastOverloads = latestCallback.overloads
 
-        var gpuApps: [String: Double]?
-        if now.timeIntervalSince(lastGPUTimesAt) >= 5 {
-            let times = Self.gpuTimeByApp()
-            let elapsed = now.timeIntervalSince(lastGPUTimesAt)
-            if elapsed < 30 {
-                var shares: [String: Double] = [:]
-                for (app, time) in times where app != "Prism" {
-                    let share = Double(time &- (lastGPUTimes[app] ?? time)) / 1e9 / elapsed
-                    if share > 0.01 { shares[app] = min(share, 1) }
-                }
-                gpuApps = shares
-            }
-            lastGPUTimes = times
-            lastGPUTimesAt = now
+        // Merge with any undelivered callback report so peaks are never lost if a prior sample is in flight.
+        let callback: LiveEngine.CallbackReport
+        if let previous = pendingCallback {
+            let useLatestPeak = latestCallback.peak >= previous.peak
+            callback = LiveEngine.CallbackReport(
+                peak: max(previous.peak, latestCallback.peak),
+                peakCPU: useLatestPeak ? latestCallback.peakCPU : previous.peakCPU,
+                frames: latestCallback.frames > 0 ? latestCallback.frames : previous.frames,
+                late: latestCallback.late,
+                overloads: latestCallback.overloads
+            )
+        } else {
+            callback = latestCallback
         }
-        let sample = SystemSample(
-            time: now, gpuDevice: Self.gpuUtilization(), gpuPrism: gpuPrism,
-            thermal: Self.thermalName, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, load: Self.loadAverage,
-            cpu: (cpu - lastCPU) / interval, callbackPeak: callback.peak, callbackPeakCPU: callback.peakCPU,
-            callbackBudget: Double(callback.frames) / engine.sampleRate, lateCallbacks: callback.late,
-            overloads: callback.overloads, gpuApps: gpuApps, latency: stats.latency,
-            underruns: stats.underruns, mode: engine.separationModel.usesLatencyPresets ? mode.rawValue : engine.separationModel.rawValue,
-            playing: stats.playing)
-        lastCPU = cpu
-        samples.append(sample)
-        if samples.count > 720 { samples.removeFirst(samples.count - 720) }
-        // Twice a second adds up over a day; while paused the samples say nothing new, so keep them in
-        // memory for the Performance window only.
-        if stats.playing { writer.write(sample, activate: true) }
+
+        // When held, paused, or silent with no Performance window open, skip IOKit/system polling completely.
+        let active = !stats.held && (stats.playing || stats.receivingAudio || !drained.isEmpty)
+        guard active || isObserved else {
+            samplingEpoch += 1
+            lastGPUMonotonic = ContinuousClock.now
+            lastSampleMonotonic = nil
+            lastCumulativeGPU = engine.cumulativeGPUSeconds
+            lastCPU = nil
+            pendingCallback = nil
+            return
+        }
+
+        let gpuSampledAt = ContinuousClock.now
+        let cumulativeGPU = engine.cumulativeGPUSeconds
+        let callbackBudget = Double(callback.frames) / engine.sampleRate
+        let modeName = engine.separationModel.usesLatencyPresets ? mode.rawValue : engine.separationModel.rawValue
+        let latency = stats.latency
+        let underruns = stats.underruns
+        let playing = stats.playing
+        let epoch = samplingEpoch
+        let includeApps = (playing && !stats.held) || isObserved
+
+        let accepted = sampler.sample(includeApps: includeApps) { [weak self] reading in
+            Task { @MainActor [weak self] in
+                guard let self, self.samplingEpoch == epoch else { return }
+                let gpuInterval = max((gpuSampledAt - self.lastGPUMonotonic).seconds, 0.05)
+                let gpuPrism = min(max((cumulativeGPU - self.lastCumulativeGPU) / gpuInterval, 0), 1)
+                let cpuShare: Double
+                if let prevCPU = self.lastCPU, let prevAt = self.lastSampleMonotonic {
+                    let cpuInterval = max((reading.sampledAt - prevAt).seconds, 0.05)
+                    cpuShare = max(0, reading.cpu - prevCPU) / cpuInterval
+                } else {
+                    cpuShare = 0
+                }
+                self.lastGPUMonotonic = gpuSampledAt
+                self.lastSampleMonotonic = reading.sampledAt
+                self.lastCumulativeGPU = cumulativeGPU
+                self.lastCPU = reading.cpu
+
+                let sample = SystemSample(
+                    time: now, gpuDevice: reading.gpuDevice, gpuPrism: gpuPrism,
+                    thermal: reading.thermal, lowPower: reading.lowPower, load: reading.load,
+                    cpu: cpuShare, callbackPeak: callback.peak, callbackPeakCPU: callback.peakCPU,
+                    callbackBudget: callbackBudget, lateCallbacks: callback.late,
+                    overloads: callback.overloads, gpuApps: reading.gpuApps, latency: latency,
+                    underruns: underruns, mode: modeName, playing: playing)
+                self.samples.append(sample)
+                if self.samples.count > 720 { self.samples.removeFirst(self.samples.count - 720) }
+                // Twice a second adds up over a day; while paused the samples say nothing new, so keep them in
+                // memory for the Performance window only.
+                if playing { self.writer.write(sample, activate: true) }
+                self.refreshSnapshot()
+            }
+        }
+        if accepted {
+            pendingCallback = nil
+        } else {
+            pendingCallback = callback
+            if !drained.isEmpty { refreshSnapshot() }
+        }
     }
 
     /// Keeps the newest 20 logs.
@@ -316,55 +545,7 @@ final class PerfRecorder {
 
     // MARK: System readings
 
-    /// The GPU's own utilisation figure (what Activity Monitor's GPU History shows).
-    static func gpuUtilization() -> Double? {
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else {
-            return nil
-        }
-        defer { IOObjectRelease(iterator) }
-        var result: Double?
-        while true {
-            let service = IOIteratorNext(iterator)
-            guard service != 0 else { break }
-            defer { IOObjectRelease(service) }
-            guard let property = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0),
-                  let statistics = property.takeRetainedValue() as? [String: Any],
-                  let utilisation = (statistics["Device Utilization %"] as? NSNumber)?.doubleValue else { continue }
-            result = max(result ?? 0, utilisation / 100)
-        }
-        return result
-    }
-
-    /// Total GPU time (ns) per app so far, from each GPU client's `AppUsage`, keyed by process name.
-    static func gpuTimeByApp() -> [String: UInt64] {
-        var result: [String: UInt64] = [:]
-        var accelerators: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &accelerators) == KERN_SUCCESS else {
-            return result
-        }
-        defer { IOObjectRelease(accelerators) }
-        while case let accelerator = IOIteratorNext(accelerators), accelerator != 0 {
-            defer { IOObjectRelease(accelerator) }
-            var clients: io_iterator_t = 0
-            guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == KERN_SUCCESS else { continue }
-            defer { IOObjectRelease(clients) }
-            while case let client = IOIteratorNext(clients), client != 0 {
-                defer { IOObjectRelease(client) }
-                guard let creator = IORegistryEntryCreateCFProperty(client, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?
-                        .takeRetainedValue() as? String,
-                      let usage = IORegistryEntryCreateCFProperty(client, "AppUsage" as CFString, kCFAllocatorDefault, 0)?
-                        .takeRetainedValue() as? [[String: Any]] else { continue }
-                // "pid 123, Name"
-                let name = creator.split(separator: ",", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? creator
-                let time = usage.compactMap { ($0["accumulatedGPUTime"] as? NSNumber)?.uint64Value }.reduce(0, +)
-                result[name, default: 0] += time
-            }
-        }
-        return result
-    }
-
-    static var thermalName: String {
+    nonisolated static var thermalName: String {
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: "nominal"
         case .fair: "fair"
@@ -374,13 +555,13 @@ final class PerfRecorder {
         }
     }
 
-    static var loadAverage: Double {
+    nonisolated static var loadAverage: Double {
         var loads = [Double](repeating: 0, count: 3)
         return getloadavg(&loads, 3) > 0 ? loads[0] : 0
     }
 
     /// CPU time this process has used, user plus system.
-    static func cpuSeconds() -> Double {
+    nonisolated static func cpuSeconds() -> Double {
         var usage = rusage()
         getrusage(RUSAGE_SELF, &usage)
         func seconds(_ t: timeval) -> Double { Double(t.tv_sec) + Double(t.tv_usec) / 1e6 }

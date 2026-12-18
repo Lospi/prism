@@ -22,12 +22,24 @@ final class MeterHub {
     /// Ticks in a row where no level moved; past half a second the link drops to 10 Hz until one does.
     private var stillTicks = 0
     private var throttled = false
-    weak var engine: LiveEngine?
+    weak var engine: LiveEngine? { didSet { if engine !== oldValue { refreshLink() } } }
     #if PROMO
     /// A take replays recorded levels instead of reading the engine.
-    var promoPeak: ((Int) -> Float)?
+    var promoPeak: ((Int) -> Float)? { didSet { refreshLink() } }
     var promoSlots = 0
     #endif
+
+    private var hasSignalSource: Bool {
+        if engine != nil { return true }
+        #if PROMO
+        if promoPeak != nil { return true }
+        #endif
+        return false
+    }
+
+    private static func isOnScreen(_ view: StemMeterNSView?) -> Bool {
+        view?.window?.occlusionState.contains(.visible) == true
+    }
 
     func register(_ view: StemMeterNSView, slot: Int) {
         entries.removeAll { $0.view == nil || $0.view === view }
@@ -40,16 +52,40 @@ final class MeterHub {
         refreshLink()
     }
 
-    /// Keeps the display link on a meter that's on screen: when its window closes or hides, a meter in
-    /// another visible window takes over, and with none on screen the link stops until one appears.
+    /// Keeps the display link on a meter that's on screen while there is an active engine (or
+    /// meters still decaying to zero). When Prism is off and meters have settled, stops the link
+    /// completely so macOS can idle / App Nap.
     func refreshLink() {
         entries.removeAll { $0.view == nil }
-        func onScreen(_ view: StemMeterNSView?) -> Bool { view?.window?.occlusionState.contains(.visible) == true }
-        if link != nil, let owner = linkOwner, onScreen(owner), entries.contains(where: { $0.view === owner }) { return }
+        let visibleView = entries.first(where: { Self.isOnScreen($0.view) })?.view
+        engine?.setMeteringEnabled(visibleView != nil)
+        let needsLink = hasSignalSource || levels.contains { $0 > 0 }
+        guard needsLink else {
+            link?.invalidate()
+            link = nil
+            linkOwner = nil
+            levels.removeAll(keepingCapacity: true)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for entry in entries {
+                guard let view = entry.view, Self.isOnScreen(view) else { continue }
+                view.update(level: 0)
+            }
+            CATransaction.commit()
+            return
+        }
+        if link != nil, let owner = linkOwner, Self.isOnScreen(owner), entries.contains(where: { $0.view === owner }) {
+            // Sync any newly revealed window immediately even if levels are currently still.
+            stillTicks = 0
+            return
+        }
         link?.invalidate()
         link = nil
         linkOwner = nil
-        guard let view = entries.first(where: { onScreen($0.view) })?.view else { return }
+        guard let view = visibleView else {
+            if !hasSignalSource { levels.removeAll(keepingCapacity: true) }
+            return
+        }
         let link = view.displayLink(target: self, selector: #selector(tick))
         #if PROMO
         // Film takes need every ProMotion frame, even on a busy Mac.
@@ -70,11 +106,14 @@ final class MeterHub {
     }
 
     @objc private func tick() {
-        var slots = engine?.slotCount ?? 0
-        #if PROMO
-        if promoPeak != nil { slots = promoSlots }
-        #endif
-        if levels.count != slots { levels = [Float](repeating: 0, count: slots) }
+        var slots = levels.count
+        if hasSignalSource {
+            slots = engine?.slotCount ?? 0
+            #if PROMO
+            if promoPeak != nil { slots = promoSlots }
+            #endif
+            if levels.count != slots { levels = [Float](repeating: 0, count: slots) }
+        }
         #if PROMO
         if let promoPeak {
             for slot in 0..<slots { levels[slot] = Self.ballistics(peak: promoPeak(slot), level: levels[slot]) }
@@ -86,9 +125,14 @@ final class MeterHub {
         #endif
         if let engine {
             for slot in 0..<slots {
-                let peak = engine.meters[slot]
-                engine.meters[slot] = 0
+                let peak = engine.takeMeterPeak(forSlot: slot)
                 let level = Self.ballistics(peak: peak, level: levels[slot])
+                if level != levels[slot] { changed = true }
+                levels[slot] = level
+            }
+        } else if !hasSignalSource {
+            for slot in levels.indices where levels[slot] > 0 {
+                let level = Self.ballistics(peak: 0, level: levels[slot])
                 if level != levels[slot] { changed = true }
                 levels[slot] = level
             }
@@ -104,14 +148,27 @@ final class MeterHub {
             link?.preferredFrameRateRange = CAFrameRateRange(minimum: 1, maximum: 10, preferred: 10)
             throttled = true
         }
-        if !changed && stillTicks > 1 { return }
+        if !changed && stillTicks > 1 {
+            if !hasSignalSource, !levels.contains(where: { $0 > 0 }) {
+                link?.invalidate()
+                link = nil
+                linkOwner = nil
+            }
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for entry in entries {
-            guard let view = entry.view else { continue }
+            guard let view = entry.view, Self.isOnScreen(view) else { continue }
             view.update(level: entry.slot < levels.count ? CGFloat(levels[entry.slot]) : 0)
         }
         CATransaction.commit()
+        if !hasSignalSource, !levels.contains(where: { $0 > 0 }) {
+            levels.removeAll(keepingCapacity: true)
+            link?.invalidate()
+            link = nil
+            linkOwner = nil
+        }
     }
 }
 

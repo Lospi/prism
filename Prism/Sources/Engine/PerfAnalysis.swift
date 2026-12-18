@@ -96,11 +96,26 @@ struct PerfAnalysis {
         prismGPU = samples.isEmpty ? 0 : samples.map(\.gpuPrism).reduce(0, +) / Double(samples.count)
 
         // Pair each chunk with the GPU load from everyone else around it.
+        // Both arrays are time-ordered, so a sliding cursor avoids an O(chunks * samples) scan.
         var quiet: [Double] = [], busy: [Double] = []
-        for chunk in chunks where chunk.gpu > 0 {
-            guard let sample = samples.min(by: { abs($0.time.timeIntervalSince(chunk.time)) < abs($1.time.timeIntervalSince(chunk.time)) }),
-                  abs(sample.time.timeIntervalSince(chunk.time)) < 1.5, let device = sample.gpuDevice else { continue }
-            if device - sample.gpuPrism > 0.3 { busy.append(chunk.gpu) } else { quiet.append(chunk.gpu) }
+        if !samples.isEmpty {
+            var index = 0
+            for chunk in chunks where chunk.gpu > 0 {
+                let target = chunk.time
+                while index + 1 < samples.count,
+                      abs(samples[index + 1].time.timeIntervalSince(target))
+                          <= abs(samples[index].time.timeIntervalSince(target)) {
+                    index += 1
+                }
+                while index > 0,
+                      abs(samples[index - 1].time.timeIntervalSince(target))
+                          < abs(samples[index].time.timeIntervalSince(target)) {
+                    index -= 1
+                }
+                let sample = samples[index]
+                guard abs(sample.time.timeIntervalSince(target)) < 1.5, let device = sample.gpuDevice else { continue }
+                if device - sample.gpuPrism > 0.3 { busy.append(chunk.gpu) } else { quiet.append(chunk.gpu) }
+            }
         }
         func median(_ x: [Double]) -> Double { x.sorted()[x.count / 2] }
         contentionSlowdown = quiet.count >= 3 && busy.count >= 3 ? median(busy) / median(quiet) : nil

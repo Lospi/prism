@@ -39,7 +39,10 @@ struct PrismPanel: View {
         .frame(width: 360)
         .onAppear {
             MeterHub.shared.engine = model.engine
-            model.refreshSources()
+            model.panelDidAppear()
+        }
+        .onDisappear {
+            model.panelDidDisappear()
         }
         .onChange(of: model.engine === nil) { MeterHub.shared.engine = model.engine }
     }
@@ -137,8 +140,8 @@ private struct SourceMenu: View {
             // Toggles, so the menu ticks the source Prism is listening to.
             ForEach(model.sources) { source in
                 Toggle(isOn: Binding(get: { model.source == source }, set: { _ in model.select(source) })) {
-                    if let icon = source.icon {
-                        Label { Text(source.name) } icon: { Image(nsImage: icon.resized(to: 16)) }
+                    if let icon = source.menuIcon {
+                        Label { Text(source.name) } icon: { Image(nsImage: icon) }
                     } else {
                         Text(source.name)
                     }
@@ -534,13 +537,3 @@ extension View {
     @inline(__always) func promoAnchor(_ id: String) -> some View { self }
 }
 #endif
-
-extension NSImage {
-    func resized(to side: CGFloat) -> NSImage {
-        let image = NSImage(size: NSSize(width: side, height: side))
-        image.lockFocus()
-        draw(in: NSRect(x: 0, y: 0, width: side, height: side))
-        image.unlockFocus()
-        return image
-    }
-}

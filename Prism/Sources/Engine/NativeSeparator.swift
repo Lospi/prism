@@ -1,3 +1,4 @@
+import Accelerate
 import AudioToolbox
 import Foundation
 
@@ -15,7 +16,14 @@ nonisolated protocol NativeSeparator: AnyObject, Sendable {
 
 nonisolated struct NativeSeparatorFailure: LocalizedError {
     let operation: String
+    /// True only when this macOS build definitively lacks or mismatches the native backend.
+    let isUnsupported: Bool
     var errorDescription: String? { operation }
+
+    init(operation: String, isUnsupported: Bool = false) {
+        self.operation = operation
+        self.isUnsupported = isUnsupported
+    }
 
     static func check(_ status: OSStatus, _ backend: String, _ operation: String) throws {
         guard status == noErr else { throw Self(operation: "\(backend) could not \(operation) (\(status)).") }
@@ -112,21 +120,20 @@ nonisolated struct NativeStems {
         }
     }
 
-    /// Builds the six stems with exact capacities and no reallocs.
+    /// Builds the six stems with exact capacities and vectorized backing subtraction.
     private static func stems(vocalsLeft: UnsafePointer<Float>, vocalsRight: UnsafePointer<Float>,
                               dryLeft: UnsafePointer<Float>, dryRight: UnsafePointer<Float>,
                               count: Int, invalidAudio: @autoclosure () -> NativeSeparatorFailure) throws -> [[Float]] {
         guard count > 0 else { return [[Float]](repeating: [], count: 6) }
-        var invalid = false
+        func isFinite(_ ptr: UnsafePointer<Float>) -> Bool {
+            for i in 0..<count where !ptr[i].isFinite { return false }
+            return true
+        }
+        guard isFinite(vocalsLeft), isFinite(vocalsRight) else { throw invalidAudio() }
         func backing(_ vocals: UnsafePointer<Float>, _ dry: UnsafePointer<Float>) -> [Float] {
             [Float](unsafeUninitializedCapacity: count) { buffer, initialized in
-                let dst = buffer.baseAddress!
-                for i in 0..<count {
-                    let v = vocals[i]
-                    let b = dry[i] - v
-                    if !v.isFinite || !b.isFinite { invalid = true }
-                    dst[i] = b
-                }
+                // vDSP_vsub(B, 1, A, 1, C, 1, n) computes C = A - B (backing = dry - vocals).
+                vDSP_vsub(vocals, 1, dry, 1, buffer.baseAddress!, 1, vDSP_Length(count))
                 initialized = count
             }
         }
@@ -135,7 +142,10 @@ nonisolated struct NativeStems {
         }
         let backingLeft = backing(vocalsLeft, dryLeft)
         let backingRight = backing(vocalsRight, dryRight)
-        if invalid { throw invalidAudio() }
+        let backingFinite = backingLeft.withUnsafeBufferPointer { l in
+            backingRight.withUnsafeBufferPointer { r in isFinite(l.baseAddress!) && isFinite(r.baseAddress!) }
+        }
+        if !backingFinite { throw invalidAudio() }
         return [copy(vocalsLeft), copy(vocalsRight), backingLeft, backingRight, copy(dryLeft), copy(dryRight)]
     }
 }
@@ -203,7 +213,7 @@ nonisolated final class NativeUnitInput {
         var size = UInt32(MemoryLayout<Double>.size)
         try NativeSeparatorFailure.check(AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0,
                                                               &latency, &size), backend, "read latency")
-        guard latency > 0, latency < 2 else { throw NativeSeparatorFailure(operation: unsupported) }
+        guard latency > 0, latency < 2 else { throw NativeSeparatorFailure(operation: unsupported, isUnsupported: true) }
         return Int((latency * sampleRate).rounded())
     }
 }

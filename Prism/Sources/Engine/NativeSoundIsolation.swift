@@ -113,7 +113,7 @@ nonisolated final class NativeSoundIsolation: NativeSeparator, @unchecked Sendab
     private static func makeUnit() throws -> UnitState {
         var description = componentDescription
         guard let component = AudioComponentFindNext(nil, &description) else {
-            throw NativeSeparatorFailure(operation: "This macOS build does not provide Apple Sound Isolation.")
+            throw NativeSeparatorFailure(operation: "This macOS build does not provide Apple Sound Isolation.", isUnsupported: true)
         }
         var instance: AudioUnit?
         try check(AudioComponentInstanceNew(component, &instance), "open")

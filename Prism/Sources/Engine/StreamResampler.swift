@@ -30,13 +30,26 @@ nonisolated final class StreamResampler {
     func reset() { converter.reset() }
 
     func process(_ blocks: [[Float]]) -> [[Float]] {
+        guard let converted = convert(blocks) else { return [] }
+        let count = Int(converted.frameLength)
+        return (0..<channels).map { Array(UnsafeBufferPointer(start: converted.floatChannelData![$0], count: count)) }
+    }
+
+    /// Resamples `blocks` and writes the planar output directly into `ring` without allocating intermediate arrays.
+    func process(_ blocks: [[Float]], into ring: RingBuffer) {
+        guard let converted = convert(blocks), converted.frameLength > 0,
+              let channelData = converted.floatChannelData else { return }
+        ring.write(channelPointers: channelData, frames: Int(converted.frameLength))
+    }
+
+    private func convert(_ blocks: [[Float]]) -> AVAudioPCMBuffer? {
         let frames = blocks.first?.count ?? 0
-        guard frames > 0 else { return [] }
+        guard frames > 0 else { return nil }
         let neededIn = AVAudioFrameCount(frames)
         if inputBuffer == nil || inputBuffer!.frameCapacity < neededIn {
             inputBuffer = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: neededIn)
         }
-        guard let buffer = inputBuffer else { return [] }
+        guard let buffer = inputBuffer else { return nil }
         buffer.frameLength = neededIn
         for c in 0..<channels {
             blocks[c].withUnsafeBufferPointer { buffer.floatChannelData![c].update(from: $0.baseAddress!, count: frames) }
@@ -45,7 +58,7 @@ nonisolated final class StreamResampler {
         if outputBuffer == nil || outputBuffer!.frameCapacity < neededOut {
             outputBuffer = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: neededOut)
         }
-        guard let converted = outputBuffer else { return [] }
+        guard let converted = outputBuffer else { return nil }
         converted.frameLength = 0
         nonisolated(unsafe) var supplied = false
         var error: NSError?
@@ -55,7 +68,6 @@ nonisolated final class StreamResampler {
             status.pointee = .haveData
             return buffer
         }
-        let count = Int(converted.frameLength)
-        return (0..<channels).map { Array(UnsafeBufferPointer(start: converted.floatChannelData![$0], count: count)) }
+        return converted
     }
 }

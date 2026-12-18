@@ -42,7 +42,7 @@ enum LiveTest {
                 if model == .instHQ3 {
                     let weights = value("--hq3-weights").map { URL(fileURLWithPath: $0) } ?? ModelLocation.hq3
                     try ModelLocation.validateHQ3(at: weights)
-                    separator = try InstHQ3ChunkSeparator(weights: weights)
+                    separator = try InstHQ3ChunkSeparator(weights: weights, precision: .float32)
                 } else {
                     separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
                 }
@@ -83,9 +83,9 @@ enum LiveTest {
             engine.silenceOutput = true
             // instrumental: everything but the vocals; all: every stem at unity; original: the dry mix.
             for (slot, name) in engine.stemNames.enumerated() {
-                engine.targetGains[slot] = preset == "original" || (preset == "instrumental" && name == "vocals") ? 0 : 1
+                engine.setTargetGain(preset == "original" || (preset == "instrumental" && name == "vocals") ? 0 : 1, forSlot: slot)
             }
-            engine.targetGains[engine.stemNames.count] = preset == "original" ? 1 : 0
+            engine.setTargetGain(preset == "original" ? 1 : 0, forSlot: engine.stemNames.count)
             try engine.start()
 
             var recorded: [[Float]] = [[], []]
