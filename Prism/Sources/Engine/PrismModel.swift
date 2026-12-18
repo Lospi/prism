@@ -226,7 +226,7 @@ final class PrismModel {
     private var statsTimer: Timer?
     private var statsTimerInterval: TimeInterval = 0
     private var idleStatsSince: Date?
-    private var silentSince: Date?
+    private var silentSince: ContinuousClock.Instant?
     private var visiblePanels = 0
     /// Rebuilds the tap if the output device's sample rate changes under it (AirPods switching to a call).
     private var rateListener: AudioListener?
@@ -456,6 +456,7 @@ final class PrismModel {
     /// Debug: listen to one process, with the speakers silent.
     func debugTap(pid: pid_t) {
         source = AudioSource(id: "pid-\(pid)", name: "Test player", target: .pids([pid]), bundleID: nil)
+        nowPlaying.bundleID = source.bundleID
         debugSilent = true
     }
 
@@ -889,16 +890,30 @@ final class PrismModel {
                 setStatsTimer(interval: 2.0, tolerance: 0.5)
             }
         }
-        // A silent tap while the player is active warrants a no-audio notice.
-        if nowPlaying.supportsTransport, nowPlaying.isPlaying, !latest.receivingAudio {
-            let now = Date()
-            let firstSilentSample = silentSince ?? now
-            silentSince = firstSilentSample
-            noAudioInput = now.timeIntervalSince(firstSilentSample) > 4
+        // Core Audio can deliver silence even when permission is denied. Only show
+        // recovery guidance when there's reason to expect audio from the source.
+        if !latest.receivingAudio, sourceHasActiveOutput {
+            let now = ContinuousClock.now
+            let start = silentSince ?? now
+            silentSince = start
+            if !noAudioInput, now - start >= .seconds(4) { noAudioInput = true }
         } else {
             silentSince = nil
-            noAudioInput = false
+            if noAudioInput { noAudioInput = false }
         }
+    }
+
+    private var sourceHasActiveOutput: Bool {
+        if nowPlaying.supportsTransport, !nowPlaying.automationDenied,
+           nowPlaying.isPlaying || nowPlaying.track != nil {
+            return nowPlaying.isPlaying
+        }
+        if source.target == .system {
+            return AudioObjects.processes.contains {
+                AudioObjects.isRunningOutput($0) && AudioObjects.pid(ofProcess: $0) != getpid()
+            }
+        }
+        return tappedProcesses.contains(where: AudioObjects.isRunningOutput)
     }
 
     // MARK: Launch at login
