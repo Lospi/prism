@@ -78,6 +78,13 @@ struct PrismApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
+            #if PRISM_REPLAY
+            CommandGroup(replacing: .appSettings) {
+                if ReplayControl.available {
+                    SettingsLink { Text("Settings…") }.keyboardShortcut(",")
+                }
+            }
+            #endif
             CommandGroup(replacing: .help) { ReportProblemButton() }
         }
 
@@ -86,6 +93,15 @@ struct PrismApp: App {
         }
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
+
+        #if PRISM_REPLAY
+        Settings {
+            TabView {
+                Tab("Cache", systemImage: "internaldrive") { ReplaySettings() }
+            }
+        }
+
+        #endif
 
         MenuBarExtra(isInserted: menuBarInserted) {
             PrismPanel(model: model, visibility: visibility)
@@ -163,7 +179,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        #if !PRISM_LOCAL_ENCLAVE
         Updater.shared.start()
+        #endif
         let arguments = ProcessInfo.processInfo.arguments
         if let i = arguments.firstIndex(of: "--tap-pid"), let pid = pid_t(arguments[i + 1]) { Self.model.debugTap(pid: pid) }
         if arguments.contains("--on") || UserDefaults.standard.bool(forKey: "on") { Self.model.turnOn() }
@@ -180,5 +198,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Closing the window keeps the music flowing; Prism quits only when asked.
+    #if PRISM_REPLAY
+    func applicationWillTerminate(_ notification: Notification) {
+        let store = ReplayControl.shared.store
+        #if PRISM_SERVICE_REPLAY
+        if let engine = Self.model.engine, ReplayControl.shared.hasTrack {
+            engine.stop()
+            engine.waitForWorker()
+            store.queue.sync {}
+        }
+        #endif
+        ReplayLocalPlayer.shared.reset()
+        if store !== ReplayStore.shared {
+            store.queue.sync { try? store.deleteAll() }
+        }
+    }
+    #endif
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }

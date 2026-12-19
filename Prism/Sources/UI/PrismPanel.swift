@@ -333,6 +333,8 @@ private struct RowButton: View {
 private struct Footer: View {
     @Bindable var model: PrismModel
     let visibility: AppVisibility
+    var replay: ReplayControl = .shared
+    @State private var cacheNotice: String?
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -349,7 +351,16 @@ private struct Footer: View {
                 }
             }
             Spacer()
-            if !model.showsSetup { StatusLabel(model: model) }   // the setup page says it all
+            if let cacheNotice, replay.enabled {
+                Text(cacheNotice)
+                    .font(.caption)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+                    .accessibilityAddTraits(.updatesFrequently)
+            } else if !model.showsSetup {   // the setup page says it all
+                if ReplayControl.available && replay.enabled && model.isOn { ReplayBadge(replay: replay) }
+                StatusLabel(model: model)
+            }
             Menu {
                 if model.availableModels.count > 1 {
                     Picker("Separation Model", selection: Binding(
@@ -368,6 +379,10 @@ private struct Footer: View {
                         }
                     }
                     .pickerStyle(.inline)
+                }
+                if ReplayControl.available {
+                    Divider()
+                    ReplayMenu(replay: replay)
                 }
                 Divider()
                 Button("Performance…") {
@@ -397,6 +412,58 @@ private struct Footer: View {
             .accessibilityLabel("More")
             .glassEffect(.regular.interactive(), in: .circle)
             .fixedSize()
+        }
+        .onChange(of: model.separationModel) { _, selected in
+            guard ReplayControl.available, replay.enabled, !selected.isNative else {
+                cacheNotice = nil
+                return
+            }
+            let count = replay.songCount(for: selected.rawValue)
+            cacheNotice = "\(count) \(count == 1 ? "song" : "songs") cached for \(selected.shortTitle)"
+        }
+        .task(id: cacheNotice) {
+            guard cacheNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            cacheNotice = nil
+        }
+    }
+}
+
+/// Instant Replay's per-song actions, kept in the More menu so the mixer stays compact.
+private struct ReplayMenu: View {
+    let replay: ReplayControl
+    @Environment(\.openSettings) private var openSettings
+
+    private var current: ReplayEntry? { replay.currentID.flatMap { id in replay.entries.first { $0.id == id } } }
+
+    var body: some View {
+        Menu("Instant Replay") {
+            if replay.enabled {
+                Button("Process Live") { replay.processLive() }
+                    .disabled(!replay.hasTrack)
+                Button("Rebuild Cache") { replay.rebuild() }
+                    .disabled(current == nil)
+                Divider()
+                Button(current?.pinned == true ? "Unpin Version" : "Pin Version") {
+                    if let id = replay.currentID { replay.pin(id) }
+                }
+                .disabled(current == nil)
+                Button("Pin All Versions") {
+                    if let id = replay.currentID { replay.pinAll(id) }
+                }
+                .disabled(current == nil)
+                Button("Remove Version from Cache") {
+                    if let id = replay.currentID { replay.remove(id) }
+                }
+                .disabled(current == nil)
+                Button("Never Cache This Song") { replay.exclude() }
+                    .disabled(!replay.hasTrack)
+                Divider()
+            }
+            Button(replay.enabled ? "Cache Settings…" : "Turn On Instant Replay…") {
+                openSettings()
+                NSApp.activate()
+            }
         }
     }
 }
@@ -431,6 +498,7 @@ private struct StatusLabel: View {
                 .frame(width: 6, height: 6)
             Text(text)
                 .font(.caption.monospacedDigit())
+                .lineLimit(1)   // shares the footer with the Instant Replay badge
                 .foregroundStyle(.secondary)
                 .contentTransition(.numericText())
         }
