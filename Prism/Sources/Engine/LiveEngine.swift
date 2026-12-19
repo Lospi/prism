@@ -6,6 +6,18 @@ import StemSeparation
 import Synchronization
 import os
 
+/// The offline replay probe drives the same render callback without opening a device.
+nonisolated protocol EngineTap: AnyObject {
+    var sampleRate: Double { get }
+    var outputDeviceName: String { get }
+    var outputDeviceID: AudioObjectID { get }
+    var deviceID: AudioObjectID { get }
+    func start(_ render: @escaping ProcessTap.Render) throws
+    func stop()
+}
+
+extension ProcessTap: EngineTap {}
+
 /// The live pipeline: tap → input ring → worker (resample, separate, resample) → output ring →
 /// real-time mixer → speakers.
 ///
@@ -72,7 +84,12 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         }
     }
 
-    private let tap: ProcessTap
+    // -1 live, 0 immediate replay, positive values retain the live model's lookahead.
+    private let replayDelay = Atomic(-1)
+    private let replayRecovering = Atomic(false)
+    private let recoveryCount = Atomic(0)
+    var replayRecoveries: Int { recoveryCount.load(ordering: .relaxed) }
+    private let tap: any EngineTap
     private let backend: Backend
     private let silenceBatch: Int
     var isNative: Bool { backend.isNative }
@@ -103,6 +120,9 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     var onFailure: (@Sendable (String) -> Void)?
 
     // Statistics.
+    #if PRISM_PLAYER_PROBE
+    var droppedInputFrames: Int { fedFrames.load(ordering: .acquiring) - inputRing.writePosition }
+    #endif
     private let fedFrames = Atomic<Int>(0)
     private let playedFrames = Atomic<Int>(0)
     private let underrunCount = Atomic<Int>(0)
@@ -132,7 +152,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     // Real-time thread state (touched only by the IO callback).
     private enum OutputState {
         case buffering
-        case priming(delay: Int, grace: Int)
+        case priming(delay: Int, grace: Int, reserve: Int)
         case playing
     }
     private var outputState = OutputState.buffering
@@ -151,8 +171,23 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     /// Testing: also copy the speaker feed here, and optionally keep the speakers silent.
     var recording: RingBuffer?
     var silenceOutput = false
+    #if PRISM_REPLAY
+    // Installed before start and owned exclusively by the worker thereafter.
+    var fixturePipeline: ReplayPipeline?
+    private let memoryWarning = Atomic(false)
+    func requestReplayEviction() {
+        memoryWarning.store(true, ordering: .releasing)
+        wake.signal()
+    }
+    #endif
 
-    init(tap: ProcessTap, backend: Backend) {
+    var transitionFrom: String?
+    private let replaySource: String?
+    init(tap: any EngineTap, backend: Backend, replaySource: String? = nil) {
+        self.replaySource = replaySource
+        // A newly attached player has no lookahead to drain. Feeding startup
+        // silence would put live frames ahead of the first replay lookup.
+        if replaySource != nil { silentRun = Int.max }
         self.tap = tap
         self.backend = backend
         stemNames = backend.stemNames
@@ -251,8 +286,10 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         thread.name = "Prism separation"
         thread.qualityOfService = .userInteractive
         thread.start()
-        overloadListener = AudioObjects.listen(tap.deviceID, kAudioDeviceProcessorOverload, queue: .global()) { [weak self] in
-            self?.overloads.add(1, ordering: .relaxed)
+        if tap.deviceID != kAudioObjectUnknown {
+            overloadListener = AudioObjects.listen(tap.deviceID, kAudioDeviceProcessorOverload, queue: .global()) { [weak self] in
+                self?.overloads.add(1, ordering: .relaxed)
+            }
         }
         do {
             try tap.start { [unowned self] input, stride, output, frames in
@@ -342,7 +379,7 @@ nonisolated final class LiveEngine: @unchecked Sendable {
     }
 
     func drainCallbackReport() -> CallbackReport {
-        CallbackReport(peak: Double(callbackPeakNanos.exchange(0, ordering: .relaxed)) / 1e9,
+        return CallbackReport(peak: Double(callbackPeakNanos.exchange(0, ordering: .relaxed)) / 1e9,
                        peakCPU: Double(callbackPeakCPUNanos.exchange(0, ordering: .relaxed)) / 1e9,
                        frames: callbackFrames.load(ordering: .relaxed),
                        late: lateCallbacks.load(ordering: .relaxed), overloads: overloads.load(ordering: .relaxed))
@@ -375,6 +412,33 @@ nonisolated final class LiveEngine: @unchecked Sendable {
 
     private func work(separator: any StreamingChunkModel, plan initial: StreamingPlan) {
         var streaming = StreamingSeparator(separator: separator, plan: initial)
+        var replay: ReplayPipeline?
+        #if PRISM_REPLAY
+        replay = fixturePipeline
+        #endif
+        // The first device callback can begin anywhere inside the HAL buffer.
+        // Keep its arbitrary zero padding out of the sample-rate converter so
+        // repeated starts have the same phase at the first audible sample.
+        let serviceInput = replaySource == "com.apple.Music" || replaySource == "com.spotify.client"
+        var awaitingSignal = ReplayControl.available && serviceInput
+        var requestedReplay: ReplayIntent?
+        #if PRISM_REPLAY
+        // The resident model is prepared before playback, off the audio worker.
+        var digest = (separator as? ReplayResidentModel)?.weightsDigest
+        #else
+        var digest: String?
+        #endif
+        func resetReplay() {
+            replay?.finishListening { saved in
+                if saved { Task { @MainActor in ReplayControl.shared.refresh() } }
+            }
+            replay?.invalidateCapture()
+            replay = nil
+            requestedReplay = nil
+            replayRecovering.store(false, ordering: .releasing)
+            replayDelay.store(-1, ordering: .releasing)
+        }
+        defer { resetReplay() }
         let toModel = rate == StreamingSeparator.sampleRate ? nil
             : StreamResampler(from: rate, to: StreamingSeparator.sampleRate, channels: 2)
         let fromModel = rate == StreamingSeparator.sampleRate ? nil
@@ -401,7 +465,9 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         }
         updateAdaptiveFloor()
         func restart() {
+            resetReplay()
             restarted = true
+            awaitingSignal = ReplayControl.available && serviceInput
             streaming.reset()
             toModel?.reset()
             fromModel?.reset()
@@ -423,13 +489,82 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                 restart()
             }
 
+            if let requestedReplay, ReplayControl.intent.withLock({ $0 }) != requestedReplay {
+                if let tail = replay?.takeUnverifiedInput() {
+                    streaming.append(left: tail[0], right: tail[1])
+                }
+                resetReplay()
+            }
             inputRing.readAll(into: &input)
             let resampleStarted = clock.now
+            if awaitingSignal && !input[0].isEmpty {
+                let skipped = StreamResampler.trimStartupPadding(&input)
+                awaitingSignal = input[0].isEmpty
+                #if PRISM_PLAYER_PROBE
+                print("SyncDiag device padding", skipped, "rate", rate)
+                #else
+                _ = skipped
+                #endif
+            }
             if !input[0].isEmpty {
                 let converted = toModel?.process(input) ?? input
-                if let left = converted.first, !left.isEmpty { streaming.append(left: left, right: converted[1]) }
+                if let left = converted.first, !left.isEmpty {
+                    if ReplayControl.available {
+                        let intent = ReplayControl.intent.withLock { $0 }
+                        if intent != requestedReplay {
+                            if let tail = replay?.takeUnverifiedInput() {
+                                streaming.append(left: tail[0], right: tail[1])
+                            }
+                            resetReplay()
+                            requestedReplay = intent
+                            // A natural segue may still have unprocessed audio. Preserve that tail.
+                            if let intent, intent.source == replaySource, intent.model == backend.model.rawValue {
+                                if digest == nil {
+                                    let file = backend.model == .roformer ? ModelLocation.sw : ModelLocation.hq3
+                                    digest = try? ModelLocation.sha256(of: file)
+                                }
+                                if let digest {
+                                    // Only actual rendered intervals are retained. Exclude the old
+                                    // track's unprocessed tail when a notification precedes a segue.
+                                    replay = try? ReplayPipeline(intent: intent, weights: digest,
+                                                                 channels: stemNames.count * 2, verifiedStart: false,
+                                                                 previousFrames: streaming.pending, transitionFrom: transitionFrom,
+                                                                 listening: { ReplayControl.intent.withLock { $0 == intent } })
+                                    transitionFrom = nil
+                                }
+                            }
+                        }
+                    }
+                    let wasCached = replay?.isCached == true
+                    let route = replay?.accept(converted) ?? .live(converted)
+                    if wasCached && replay?.isCached == false { replayRecovering.store(true, ordering: .releasing) }
+                    switch route {
+                    case .collecting: break
+                    case .cached(let block):
+                        guard flushRequests.load(ordering: .acquiring) == flushes else { continue }
+                        let delay = replay?.intent.continuous == true
+                            ? Int(Double(streaming.requiredPending) * rate / StreamingSeparator.sampleRate) : 0
+                        replayRecovering.store(false, ordering: .releasing)
+                        replayDelay.store(delay, ordering: .releasing)
+                        if let fromModel { fromModel.process(block, into: outputRing) }
+                        else { outputRing.write(block) }
+                    case .live(let samples):
+                        replayDelay.store(-1, ordering: .releasing)
+                        streaming.append(left: samples[0], right: samples[1])
+                    }
+                }
                 resampleIn += (clock.now - resampleStarted).seconds
             }
+            #if PRISM_REPLAY
+            let pressured = memoryWarning.exchange(false, ordering: .acquiringAndReleasing)
+            if let replay, replay.isCached, let resident = separator as? ReplayResidentModel,
+               resident.isResident {
+                let minutes = min(60, max(0, replay.intent.idleMinutes))
+                if pressured || (minutes > 0 && clock.now - idleSince >= .seconds(minutes * 60)) {
+                    resident.evict()
+                }
+            }
+            #endif
             guard streaming.canProcess else {
                 if !cacheCleared, clock.now - idleSince > .seconds(20) {
                     separator.releaseCache()
@@ -451,7 +586,8 @@ nonisolated final class LiveEngine: @unchecked Sendable {
                         - Double(inputRing.available) / rate
                     timeout = min(max(missing, 0.002), activeCap)
                 }
-                _ = wake.wait(timeout: .now() + timeout)
+                let polling = replay != nil && !hold.load(ordering: .relaxed)
+                _ = wake.wait(timeout: .now() + (polling ? min(timeout, 0.005) : timeout))
                 continue
             }
             let pendingBefore = streaming.pending
@@ -490,8 +626,11 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             cacheCleared = false
             // A flush that arrived mid-chunk makes this block stale.
             guard flushRequests.load(ordering: .acquiring) == flushes else { signposter.endInterval("chunk", signpost); continue }
+            if separator.failures == failuresBefore { replay?.capture(block, elapsed: chunkSeconds) }
+            else { replay?.invalidateCapture() }
             let headroom = Double(outputRing.available) / rate
             let outStarted = clock.now
+            replayRecovering.store(false, ordering: .releasing)
             if let fromModel {
                 fromModel.process(block, into: outputRing)
             } else {
@@ -726,6 +865,14 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         return min(max(base, overrun) + marginBump, ceiling)
     }
 
+    /// Start from silence at the chosen levels. Ramping from the previous mix
+    /// would expose muted stems during the first callback after buffering.
+    private func applyStartingGains() {
+        for slot in 0..<slotCount {
+            currentGains[slot] = Float(bitPattern: targetGainBits[slot].load(ordering: .relaxed))
+        }
+    }
+
     private func mix(frames: Int) {
         let target = discardTarget.exchange(-1, ordering: .acquiring)
         if target >= 0 {
@@ -743,20 +890,35 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         case .buffering:
             if available > 0 {
                 let expected = expectedChunkFrames.load(ordering: .relaxed)
+                let replayFrames = replayDelay.load(ordering: .acquiring)
+                if replayFrames == 0 {
+                    applyStartingGains()
+                    outputState = .playing
+                    break
+                }
                 let delay = primingMargin(bufferedFrames: available, expectedChunkFrames: expected)
-                outputState = .priming(delay: delay, grace: expected / 2)
+                    + max(0, replayFrames - available)
+                // Near saturation the first chunk can cover the estimated GPU
+                // time but not the wait for fresh input and a slower second
+                // inference. Let the ring actually fill past a step in that
+                // case. The grace runs concurrently with production and ends
+                // as soon as enough audio arrives. Never wait on a short tail.
+                let step = planStep.load(ordering: .relaxed)
+                let busy = replayFrames < 0 && expected > step / 2
+                let reserve = busy ? max(step, expected) + min(step / 2, Int(rate * 0.25)) : 0
+                let grace = busy ? max(step, expected / 2) : expected / 2
+                outputState = .priming(delay: delay, grace: grace, reserve: reserve)
             }
             playing.store(false, ordering: .relaxed)
             return
-        case .priming(let delay, let grace):
+        case .priming(let delay, let grace, let reserve):
             if delay > frames {
-                outputState = .priming(delay: delay - frames, grace: grace)
+                outputState = .priming(delay: delay - frames, grace: grace, reserve: reserve)
             } else if grace > frames, inputActive.load(ordering: .relaxed),
-                      available < expectedChunkFrames.load(ordering: .relaxed) {
-                // A short first chunk can run out if the next one is slower than the estimate.
-                // Give that chunk time to land while the source is still producing audio.
-                outputState = .priming(delay: 0, grace: grace - frames)
+                      available < max(silentRun == 0 ? reserve : 0, expectedChunkFrames.load(ordering: .relaxed)) {
+                outputState = .priming(delay: 0, grace: grace - frames, reserve: reserve)
             } else {
+                if replayDelay.load(ordering: .acquiring) >= 0 { applyStartingGains() }
                 outputState = .playing
             }
             return
@@ -814,7 +976,10 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         outputRing.consume(count)
         playedFrames.add(count, ordering: .relaxed)
 
-        if count < frames {
+        // Drain verified audio before re-locking. Fade even when the last
+        // verified sample lands exactly at the end of this callback.
+        let recovery = count == available && replayRecovering.exchange(false, ordering: .acquiringAndReleasing)
+        if count < frames || recovery {
             if count > 0 {
                 // Smooth short fade-out so draining to silence (end-of-track or underrun) never clicks.
                 let fade = min(count, max(1, Int(rate * 0.003)))
@@ -828,7 +993,9 @@ nonisolated final class LiveEngine: @unchecked Sendable {
             }
             outputState = .buffering
             master = 0
-            if silentRun == 0 {
+            if recovery {
+                recoveryCount.add(1, ordering: .relaxed)
+            } else if silentRun == 0 {
                 // Starved while the source is still playing: the model fell behind. Buffer a bit more.
                 underrunCount.add(1, ordering: .relaxed)
                 marginBump += planStep.load(ordering: .relaxed) / 4
@@ -836,3 +1003,79 @@ nonisolated final class LiveEngine: @unchecked Sendable {
         }
     }
 }
+
+#if PRISM_REPLAY
+/// The worker owns inference and eviction. Readers of counters take a short
+/// snapshot so a reload never holds a lock needed by the UI.
+nonisolated final class ReplayResidentModel: StreamingChunkModel {
+    private struct State: Sendable {
+        var loaded: (any StreamingChunkModel)?
+        var timing: ChunkSeparator.Timing
+        var seconds = 0.0
+        var failures = 0
+    }
+    private let state: Mutex<State>
+    private let model: SeparationModel
+    let stemNames: [String]
+    let weightsDigest: String?
+    init(_ loaded: any StreamingChunkModel, model: SeparationModel) {
+        // Hash once per loaded model, not once per tap or first eligible song.
+        weightsDigest = try? ModelLocation.sha256(of: model == .roformer ? ModelLocation.sw : ModelLocation.hq3)
+        stemNames = loaded.stemNames
+        self.model = model
+        state = Mutex(State(loaded: loaded, timing: loaded.lastTiming))
+    }
+    var lastTiming: ChunkSeparator.Timing { state.withLock { $0.loaded?.lastTiming ?? $0.timing } }
+    var cumulativeGPUSeconds: Double { state.withLock { $0.seconds + ($0.loaded?.cumulativeGPUSeconds ?? 0) } }
+    var failures: Int { state.withLock { $0.failures + ($0.loaded?.failures ?? 0) } }
+    var isResident: Bool { state.withLock { $0.loaded != nil } }
+    func releaseCache() { Memory.clearCache() }
+
+    private static let retirement = DispatchQueue(label: "Prism.replay.retire", qos: .utility)
+    private final class Retired: Sendable {
+        let value: Mutex<(any StreamingChunkModel)?>
+        init(_ model: any StreamingChunkModel) { value = Mutex(model) }
+    }
+    func evict() {
+        // Transfer the last reference off the playback worker before freeing
+        // MLX allocations. Synchronous destruction can exhaust the replay buffer.
+        let retired = state.withLock { current -> Retired? in
+            guard let loaded = current.loaded else { return nil }
+            current.timing = loaded.lastTiming
+            current.seconds += loaded.cumulativeGPUSeconds
+            current.failures += loaded.failures
+            current.loaded = nil
+            return Retired(loaded)
+        }
+        guard let retired else { return }
+        Self.retirement.async {
+            // Empty the box here even if the submitting worker still holds it.
+            retired.value.withLock { $0 = nil }
+            Memory.clearCache()
+        }
+    }
+    func separate(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int, output: Range<Int>?) -> [Float] {
+        do {
+            let separator: any StreamingChunkModel
+            if let loaded = state.withLock({ $0.loaded }) {
+                separator = loaded
+            } else {
+                if model == .instHQ3 {
+                    try ModelLocation.validateHQ3(at: ModelLocation.hq3)
+                    separator = try InstHQ3ChunkSeparator(weights: ModelLocation.hq3, precision: .float32)
+                } else {
+                    if let weightsDigest, try ModelLocation.sha256(of: ModelLocation.sw) != weightsDigest {
+                        throw ReplayError.invalid
+                    }
+                    separator = try ChunkSeparator(weights: ModelLocation.sw, precision: .bfloat16)
+                }
+                state.withLock { $0.loaded = separator }
+            }
+            return separator.separate(left: left, right: right, count: count, output: output)
+        } catch {
+            state.withLock { $0.failures += 1 }
+            return Array(repeating: 0, count: (output?.count ?? count) * stemNames.count * 2)
+        }
+    }
+}
+#endif

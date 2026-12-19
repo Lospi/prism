@@ -183,6 +183,9 @@ final class PrismModel {
         }
     }
     var bypass = false { didSet { applyGains() } }
+    #if PRISM_SERVICE_REPLAY
+    private var transitionFrom: String?
+    #endif
     private(set) var separationModel = SeparationModel.roformer
     private var availableNativeModels: Set<SeparationModel> = []
     private var preparationTask: Task<Void, Never>?
@@ -288,6 +291,10 @@ final class PrismModel {
     }
 
     private func handleMemoryPressure() {
+        #if PRISM_REPLAY
+        ReplayScheduler.pressure(seconds: 60)
+        engine?.requestReplayEviction()
+        #endif
         if (!isOn && engine == nil) || usesNativeModel {
             unloadPreparedModel()
         } else if let engine, !engine.stats.playing {
@@ -298,8 +305,14 @@ final class PrismModel {
     private func scheduleIdleModelUnload() {
         idleUnloadTask?.cancel()
         guard prepared != nil else { return }
+        var delay = Self.idleUnloadDelay
+        if ReplayControl.available, ReplayControl.shared.enabled {
+            let minutes = ReplayControl.shared.idleMinutes
+            guard minutes > 0 else { return }
+            delay = .seconds(min(minutes, 60) * 60)
+        }
         idleUnloadTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.idleUnloadDelay)
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
             guard (!self.isOn && self.engine == nil) || self.usesNativeModel else { return }
             self.unloadPreparedModel()
@@ -343,6 +356,9 @@ final class PrismModel {
         let resume = isOn && !isFailed && (!installing || startPlaybackAfterDownload)
         let preset = activePreset
         if isOn { turnOff() }
+        #if PRISM_SERVICE_REPLAY
+        transitionFrom = resume && !model.isNative && !separationModel.isNative ? separationModel.rawValue : nil
+        #endif
         separationModel = model
         if !model.isNative, prepared?.model != model {
             prepared = nil
@@ -649,7 +665,11 @@ final class PrismModel {
         silence.withUnsafeBufferPointer { s in
             _ = separator.separate(left: s.baseAddress!, right: s.baseAddress!, count: plan.context, output: wanted)
         }
+        #if PRISM_REPLAY
+        return ReplayResidentModel(separator, model: model)
+        #else
         return separator
+        #endif
     }
 
     func turnOff() {
@@ -799,8 +819,13 @@ final class PrismModel {
     private func startEngine(backend: LiveEngine.Backend, processes: [AudioObjectID]) {
         do {
             let tap = try ProcessTap(target: source.target, processes: processes)
-            let engine = LiveEngine(tap: tap, backend: backend)
+            let engine = LiveEngine(tap: tap, backend: backend, replaySource: source.bundleID)
+            #if PRISM_SERVICE_REPLAY
+            engine.transitionFrom = transitionFrom
+            transitionFrom = nil
+            #endif
             self.engine = engine
+            if ReplayControl.available { ReplayControl.shared.update(nowPlaying, model: separationModel, mode: mode) }
             engine.silenceOutput = debugSilent
             engine.onFailure = { [weak self, weak engine] message in
                 Task { @MainActor [weak self, weak engine] in
@@ -843,7 +868,9 @@ final class PrismModel {
     private func handle(_ event: NowPlaying.Event) {
         guard let engine else { return }
         prismLog.notice("event \(String(describing: event), privacy: .public)")
-        perf.event(String(describing: event), nowPlaying.track.map { "\($0.title) — \($0.artist)" } ?? "")
+        // Performance reports can be shared. Keep listening history out of them.
+        perf.event(String(describing: event))
+        if ReplayControl.available { ReplayControl.shared.update(nowPlaying, model: separationModel, mode: mode) }
         switch event {
         case .paused: engine.setHold(true)
         case .resumed:
@@ -866,7 +893,15 @@ final class PrismModel {
             handleEngineFailure(message)
             return
         }
+        if ReplayControl.available { ReplayControl.shared.update(nowPlaying, model: separationModel, mode: mode) }
         let latest = engine.stats
+        #if PRISM_REPLAY
+        let activeAudio = !latest.held && (latest.playing || latest.receivingAudio)
+        if activeAudio && ((stats?.underruns ?? 0) < latest.underruns ||
+            (latest.load > 0.8 && ReplayControl.shared.status != "Cached")) {
+            ReplayScheduler.pressure(seconds: 5)
+        }
+        #endif
         perf.tick(engine: engine, stats: latest, mode: mode)
         if stats?.latency.rounded(toPlaces: 1) != latest.latency.rounded(toPlaces: 1) || stats?.playing != latest.playing
             || stats?.receivingAudio != latest.receivingAudio || stats?.chunkMilliseconds != latest.chunkMilliseconds

@@ -40,6 +40,31 @@ nonisolated final class ProcessTap: @unchecked Sendable {
     private var procID: AudioDeviceIOProcID?
     /// The aggregate device the IO callback runs on.
     var deviceID: AudioObjectID { aggregateID }
+    #if PRISM_PLAYER_PROBE
+    // One HAL writer. Read only after the IOProc has stopped.
+    private nonisolated final class Diagnostics: @unchecked Sendable {
+        var unequalCallbacks = 0
+        var discontinuities = 0
+        var expectedSampleTime: Double?
+        var firstSignal: UInt64 = 0
+        var lastSignal: UInt64 = 0
+        var peak: Float = 0
+        var invalid = false
+    }
+    private let diagnostics = Diagnostics()
+    var probeOutput: (first: UInt64, last: UInt64, peak: Float, invalid: Bool) {
+        (diagnostics.firstSignal, diagnostics.lastSignal, diagnostics.peak, diagnostics.invalid)
+    }
+    func resetProbeOutput() {
+        diagnostics.firstSignal = 0
+        diagnostics.lastSignal = 0
+        diagnostics.peak = 0
+        diagnostics.invalid = false
+        diagnostics.expectedSampleTime = nil
+    }
+    var unequalCallbacks: Int { diagnostics.unequalCallbacks }
+    var discontinuities: Int { diagnostics.discontinuities }
+    #endif
     private let tapIsInterleaved: Bool
     private let tapChannels: Int
     /// Non-interleaved taps are copied here so the renderer sees one layout.
@@ -119,23 +144,40 @@ nonisolated final class ProcessTap: @unchecked Sendable {
     /// and the output device's buffers to fill.
     func start(_ render: @escaping Render) throws {
         let channels = tapChannels, interleaved = tapIsInterleaved, scratch = scratch
-        let block: AudioDeviceIOBlock = { _, inputData, _, outputData, _ in
+        #if PRISM_PLAYER_PROBE
+        let counters = diagnostics
+        #endif
+        let block: AudioDeviceIOBlock = { _, inputData, stamp, outputData, _ in
             let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
             let outputs = UnsafeMutableAudioBufferListPointer(outputData)
             var frames = 0
             if let first = outputs.first, first.mNumberChannels > 0 {
                 frames = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * Int(first.mNumberChannels))
             }
+            #if PRISM_PLAYER_PROBE
+            let outputFrames = frames
+            if stamp.pointee.mFlags.contains(.sampleTimeValid) {
+                let time = stamp.pointee.mSampleTime
+                if let expected = counters.expectedSampleTime, abs(expected - time) >= 1 { counters.discontinuities += 1 }
+                counters.expectedSampleTime = time + Double(outputFrames)
+            }
+            #endif
             var source: UnsafePointer<Float>?
             var stride = max(channels, 1)
             if interleaved, let tap = inputs.last, let data = tap.mData {
                 stride = Int(max(tap.mNumberChannels, 1))
                 let inputFrames = Int(tap.mDataByteSize) / (MemoryLayout<Float>.size * stride)
+                #if PRISM_PLAYER_PROBE
+                if inputFrames != outputFrames { counters.unequalCallbacks += 1 }
+                #endif
                 frames = frames == 0 ? inputFrames : min(frames, inputFrames)
                 source = UnsafePointer(data.assumingMemoryBound(to: Float.self))
             } else if !interleaved, inputs.count >= channels, channels > 0 {
                 let planes = inputs.suffix(channels)
                 let inputFrames = Int(planes.first!.mDataByteSize) / MemoryLayout<Float>.size
+                #if PRISM_PLAYER_PROBE
+                if inputFrames != outputFrames { counters.unequalCallbacks += 1 }
+                #endif
                 frames = frames == 0 ? inputFrames : min(frames, inputFrames, 16_384 / channels)
                 for (c, plane) in planes.enumerated() {
                     guard let data = plane.mData?.assumingMemoryBound(to: Float.self) else { continue }
@@ -144,6 +186,23 @@ nonisolated final class ProcessTap: @unchecked Sendable {
                 source = UnsafePointer(scratch)
             }
             render(source, stride, outputData, frames)
+            #if PRISM_PLAYER_PROBE
+            // Only aggregate measurements leave the callback. Never retain audio.
+            var peak: Float = 0
+            for buffer in outputs {
+                guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                for i in 0..<(Int(buffer.mDataByteSize) / MemoryLayout<Float>.size) {
+                    if !data[i].isFinite { counters.invalid = true; data[i] = 0 }
+                    peak = max(peak, abs(data[i]))
+                }
+            }
+            if peak > 0.0001 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if counters.firstSignal == 0 { counters.firstSignal = now }
+                counters.lastSignal = now
+                counters.peak = max(counters.peak, peak)
+            }
+            #endif
         }
         try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil, block), "Creating the IO callback")
         try Self.checkCapture(AudioDeviceStart(aggregateID, procID), "Starting audio")

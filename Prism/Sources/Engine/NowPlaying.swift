@@ -87,6 +87,10 @@ final class NowPlaying {
         let newPosition = info["Playback Position"] as? Double
             ?? (app == Self.music ? (previous?.id == id ? expected : 0) : nil)
         let duration = previous?.duration
+        // Observers use the current identity to invalidate replay. Publish the
+        // new track before delivering a jump, pause or resume.
+        var jumped = false
+        var transport: Event?
 
         if let previous, previous.id != id {
             // A new track. If the last one was nearly over it's a natural segue, and the tail still in
@@ -94,13 +98,13 @@ final class NowPlaying {
             // when its crossfade starts (up to 12 s early), and a wrong flush cuts music while a missed
             // one only lets a few seconds of the old song finish, so only a clear skip flushes.
             let skipped = previous.duration.flatMap { duration in expected.map { $0 < duration - 15 } } ?? false
-            prismLog.notice("track \(previous.title, privacy: .public) → \(info["Name"] as? String ?? "", privacy: .public): expected \(expected ?? -1) of \(previous.duration ?? -1), skipped \(skipped)")
-            if skipped { onEvent?(.jumped) }
+            prismLog.notice("track transition, skipped \(skipped)")
+            jumped = skipped
         } else if previous != nil, let newPosition, let expected, abs(newPosition - expected) > 1.5 {
             // Back to the start from the last few seconds is the same track looping (repeat one), not a seek.
             let looped = newPosition < 3 && duration.map { expected > $0 - 15 } == true
             prismLog.notice("\(looped ? "loop" : "seek", privacy: .public) \(expected) → \(newPosition)")
-            if !looped { onEvent?(.jumped) }
+            jumped = !looped
         }
 
         if nowPlaying != isPlaying || previous?.id != id {
@@ -109,9 +113,9 @@ final class NowPlaying {
             let reachedEnd = !nowPlaying && previous?.id == id
                 && duration.flatMap { duration in expected.map { $0 > duration - 2.5 } } == true
             if reachedEnd {
-                prismLog.notice("end of \(previous?.title ?? "", privacy: .public): letting the tail play out")
+                prismLog.notice("end of track, letting the tail play out")
             } else {
-                onEvent?(nowPlaying ? .resumed : .paused)
+                transport = nowPlaying ? .resumed : .paused
             }
         }
 
@@ -121,6 +125,8 @@ final class NowPlaying {
         track = Track(id: id, title: info["Name"] as? String ?? "", artist: info["Artist"] as? String ?? "",
                       album: info["Album"] as? String ?? "", duration: durationMs.map { $0 / 1000 },
                       artwork: artworkCache[id] ?? (previous?.id == id ? previous?.artwork : nil))
+        if jumped { onEvent?(.jumped) }
+        if let transport { onEvent?(transport) }
         if app == Self.spotify, track?.artwork == nil { fetchSpotifyArtwork(id) }
     }
 
