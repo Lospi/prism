@@ -210,7 +210,7 @@ nonisolated enum ModelLocation {
         }
     }
 
-    private static func sha256(of file: URL) throws -> String {
+    static func sha256(of file: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -226,15 +226,18 @@ nonisolated enum AudioDecoding {
         let source = file.processingFormat
         let startFrame = AVAudioFramePosition(offset * source.sampleRate)
         file.framePosition = min(startFrame, file.length)
-        let frames = AVAudioFrameCount(min(Double(file.length - file.framePosition), seconds * source.sampleRate))
-        let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frames)!
-        try file.read(into: input, frameCount: frames)
+        let requested = min(Double(file.length - file.framePosition), seconds * source.sampleRate)
+        guard source.sampleRate > 0, source.channelCount > 0, requested >= 1,
+              requested <= Double(UInt32.max), requested * 44_100 / source.sampleRate <= Double(UInt32.max - 4096),
+              let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(requested))
+        else { throw CocoaError(.fileReadCorruptFile) }
+        try file.read(into: input, frameCount: input.frameCapacity)
 
         let target = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2)!
-        let converter = AVAudioConverter(from: source, to: target)!
+        guard let converter = AVAudioConverter(from: source, to: target) else { throw CocoaError(.fileReadCorruptFile) }
         converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
         let capacity = AVAudioFrameCount(Double(input.frameLength) * 44_100 / source.sampleRate) + 4_096
-        let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity)!
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { throw CocoaError(.fileReadCorruptFile) }
         nonisolated(unsafe) var supplied = false
         var error: NSError?
         converter.convert(to: output, error: &error) { _, status in

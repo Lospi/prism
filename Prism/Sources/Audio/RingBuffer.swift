@@ -11,7 +11,13 @@ nonisolated final class RingBuffer: @unchecked Sendable {
     private let written = Atomic<Int>(0)
     private let read = Atomic<Int>(0)
 
-    init(channels: Int, capacity: Int) {
+    // Reserve recent input behind the consumer without shrinking producer space.
+    private let history: Int
+    var readPosition: Int { read.load(ordering: .relaxed) }
+
+    init(channels: Int, capacity: Int, history: Int = 0) {
+        self.history = history
+        let capacity = capacity + history
         self.channels = channels
         self.capacity = capacity
         storage = .allocate(capacity: channels * capacity)
@@ -29,8 +35,13 @@ nonisolated final class RingBuffer: @unchecked Sendable {
     }
 
     var available: Int { written.load(ordering: .acquiring) - read.load(ordering: .acquiring) }
-    var space: Int { capacity - available }
+    var space: Int { capacity - history - available }
     var writePosition: Int { written.load(ordering: .acquiring) }
+
+    #if PRISM_REPLAY_AUDIT
+    private let rejected = Atomic(0)
+    var rejectedFrames: Int { rejected.load(ordering: .relaxed) }
+    #endif
 
     // MARK: Producer
 
@@ -38,7 +49,10 @@ nonisolated final class RingBuffer: @unchecked Sendable {
     /// `channels` of each frame (or `nil` for silence). Drops what doesn't fit.
     func write(interleaved source: UnsafePointer<Float>?, stride: Int, frames: Int) {
         let start = written.load(ordering: .relaxed)
-        let count = min(frames, capacity - (start - read.load(ordering: .acquiring)))
+        let count = min(frames, capacity - history - (start - read.load(ordering: .acquiring)))
+        #if PRISM_REPLAY_AUDIT
+        if count < frames { rejected.add(frames - count, ordering: .relaxed) }
+        #endif
         guard count > 0 else { return }
         let offset = start % capacity
         let first = min(count, capacity - offset)
@@ -73,7 +87,10 @@ nonisolated final class RingBuffer: @unchecked Sendable {
     /// Writes planar blocks directly from raw channel pointers (zero intermediate array allocation).
     func write(channelPointers: UnsafePointer<UnsafeMutablePointer<Float>>, frames: Int) {
         let start = written.load(ordering: .relaxed)
-        let count = min(frames, capacity - (start - read.load(ordering: .acquiring)))
+        let count = min(frames, capacity - history - (start - read.load(ordering: .acquiring)))
+        #if PRISM_REPLAY_AUDIT
+        if count < frames { rejected.add(frames - count, ordering: .relaxed) }
+        #endif
         guard count > 0 else { return }
         let offset = start % capacity
         let first = min(count, capacity - offset)
@@ -91,7 +108,10 @@ nonisolated final class RingBuffer: @unchecked Sendable {
     func write(_ blocks: [[Float]]) {
         let frames = blocks.first?.count ?? 0
         let start = written.load(ordering: .relaxed)
-        let count = min(frames, capacity - (start - read.load(ordering: .acquiring)))
+        let count = min(frames, capacity - history - (start - read.load(ordering: .acquiring)))
+        #if PRISM_REPLAY_AUDIT
+        if count < frames { rejected.add(frames - count, ordering: .relaxed) }
+        #endif
         guard count > 0 else { return }
         for c in 0..<channels {
             let channel = storage + c * capacity
@@ -105,6 +125,43 @@ nonisolated final class RingBuffer: @unchecked Sendable {
     }
 
     // MARK: Consumer
+
+    /// Find a unique stereo onset following digital silence near the player
+    /// clock estimate. Never move the SPSC read cursor backwards.
+    func opening(near estimate: Int, rate: Double, floor: Int) -> Int? {
+        guard channels == 2, history > 0 else { return nil }
+        let radius = Int(rate * 0.12)
+        let quiet = max(1, Int(rate * 0.015))
+        let lower = max(0, floor, readPosition - history, estimate - radius - quiet)
+        let upper = min(writePosition, estimate + radius + 1)
+        guard upper - lower > quiet else { return nil }
+        var run = 0
+        var found: Int?
+        for frame in lower..<upper {
+            let index = frame % capacity
+            if storage[index] == 0 && storage[index + capacity] == 0 {
+                run += 1
+            } else {
+                if run >= quiet {
+                    guard found == nil else { return nil }
+                    found = frame
+                }
+                run = 0
+            }
+        }
+        return found
+    }
+
+    func recentStereo(from start: Int) -> [[Float]]? {
+        let count = readPosition - start
+        guard channels == 2, start >= 0, count > 0, count <= history else { return nil }
+        return (0..<2).map { channel in
+            [Float](unsafeUninitializedCapacity: count) { buffer, initialized in
+                peek(channel: channel, into: buffer.baseAddress!, frames: count, offset: -count)
+                initialized = count
+            }
+        }
+    }
 
     /// Returns a contiguous read pointer for `frames` of channel `c`, copying into `scratch`
     /// only on the rare ring wrap-around boundary.

@@ -52,7 +52,9 @@ targets:
         SWIFT_STRICT_CONCURRENCY: complete
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
         # `PRISM_PROMO=PROMO` on the xcodebuild line builds the launch film's tools. Empty for every normal build.
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(PRISM_PROMO)"
+        # PRISM_REPLAY=PRISM_REPLAY enables local validation and the beta settings.
+        # Add PRISM_LOCAL_ENCLAVE to PRISM_REPLAY for the separate local-only hardware-backed beta.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(PRISM_PROMO) $(PRISM_REPLAY)"
       configs:
         Debug:
           SWIFT_OPTIMIZATION_LEVEL: "-O"

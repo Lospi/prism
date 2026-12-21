@@ -4,6 +4,13 @@ import AppKit
 enum Main {
     static func main() {
         let arguments = CommandLine.arguments
+        #if PRISM_PLAYER_PROBE
+        exit(PlayerProbe.run(arguments))
+        #else
+        #if PRISM_REPLAY
+        if arguments.contains("--replay-local-test") { exit(ReplayLocalBench.run(arguments)) }
+        if arguments.contains("--replay-test") { exit(ReplayBench.run(arguments)) }
+        #endif
         if arguments.contains("--bench") { exit(Bench.run(arguments)) }
         if arguments.contains("--live-test") { exit(LiveTest.run(arguments)) }
         if arguments.contains("--perf-report") { exit(PerfReport.run(arguments)) }
@@ -27,5 +34,6 @@ enum Main {
             exit(0)
         }
         PrismApp.main()
+        #endif
     }
 }

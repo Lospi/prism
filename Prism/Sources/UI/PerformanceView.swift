@@ -11,6 +11,33 @@ struct PerformanceView: View {
         let snapshot = perf.snapshot
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if let rates = model.sampleRates {
+                    Section(title: "Sample rates", caption: nil) {
+                        GlassEffectContainer {
+                            HStack(spacing: 10) {
+                                Metric(title: "Input", value: sampleRate(rates.input), detail: "Audio capture")
+                                Metric(title: "Model", value: sampleRate(rates.model), detail: "Separation")
+                                Metric(title: "Output", value: sampleRate(rates.output), detail: "Output device")
+                            }
+                        }
+                    }
+                }
+                if ReplayControl.available {
+                    CacheDiagnostics(replay: .shared)
+                }
+                if let latest = snapshot.windowSamples.last {
+                    Section(title: "Output continuity", caption: "Time without output while input was active, including rebuffering after seeks. Startup and pauses are excluded.") {
+                        LabeledContent("Output Delay", value: String(format: "%.3f s", latest.latency))
+                            .monospacedDigit()
+                        if let gaps = latest.interruptions, let seconds = latest.interruptedSeconds {
+                            HStack {
+                                Text(gaps == 1 ? "1 interruption" : "\(gaps) interruptions")
+                                Spacer()
+                                Text(String(format: "%.3f s total", seconds)).monospacedDigit()
+                            }
+                        }
+                    }
+                }
                 if let analysis = snapshot.analysis {
                     Metrics(analysis: analysis)
                     Section(title: "Chunk time", caption: "Each bar is one model step; it has to finish inside the step (dashed) to keep up.") {
@@ -27,6 +54,9 @@ struct PerformanceView: View {
                             ForEach(analysis.findings) { FindingRow(finding: $0) }
                         }
                     }
+                } else if let latest = snapshot.windowSamples.last, latest.replaySelected == true {
+                    Text(latest.playing ? "Playing cached audio" : "Buffering cached audio")
+                        .foregroundStyle(.secondary)
                 } else {
                     ContentUnavailableView("No measurements yet", systemImage: "gauge.with.dots.needle.33percent",
                                            description: Text(model.isOn ? "Play something and Prism will start measuring." : "Turn Prism on and play something."))
@@ -47,6 +77,27 @@ struct PerformanceView: View {
         .frame(minWidth: 560, idealWidth: 620, minHeight: 520, idealHeight: 760)
         .onAppear { perf.addViewer() }
         .onDisappear { perf.removeViewer() }
+    }
+
+    private func sampleRate(_ rate: Double?) -> String {
+        guard let rate else { return "Unavailable" }
+        return "\((rate / 1_000).formatted(.number.precision(.fractionLength(0...3)))) kHz"
+    }
+}
+
+private struct CacheDiagnostics: View {
+    let replay: ReplayControl
+
+    var body: some View {
+        Section(title: "Smart Cache", caption: "A verification retry can recover without switching to live output.") {
+            LabeledContent("Hit Rate", value: replay.hitRate.formatted(.percent.precision(.fractionLength(0))))
+            LabeledContent("Estimated Processing Time Saved",
+                           value: Duration.seconds(replay.secondsSaved).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated)))
+            LabeledContent("Verification Retries", value: replay.verificationRetries.formatted())
+            LabeledContent("Sync Failures", value: replay.syncFailures.formatted())
+            LabeledContent("Switches from Cached to Live", value: replay.liveFallbacks.formatted())
+        }
+        .monospacedDigit()
     }
 }
 
@@ -76,9 +127,8 @@ private struct Metrics: View {
                 Metric(title: "Typical chunk", value: ms(analysis.p50), detail: "of \(ms(analysis.step))")
                 Metric(title: "Slow chunks", value: ms(analysis.p95), detail: "95th percentile")
                 Metric(title: "Closest call", value: String(format: "%.2f s", analysis.minHeadroom),
-                       detail: analysis.underruns == 0 ? "no dropouts" : "\(analysis.underruns) dropout\(analysis.underruns == 1 ? "" : "s")",
+                       detail: analysis.underruns == 0 ? "no underruns" : "\(analysis.underruns) underrun\(analysis.underruns == 1 ? "" : "s")",
                        warning: analysis.underruns > 0)
-                Metric(title: "Delay", value: String(format: "%.1f s", analysis.latency), detail: "behind the source")
             }
         }
     }

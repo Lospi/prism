@@ -8,6 +8,7 @@ enum Palette {
 struct PrismPanel: View {
     @Bindable var model: PrismModel
     var visibility: AppVisibility = AppDelegate.visibility
+    @AppStorage("musicTransitionWarningCollapsed") private var musicTransitionWarningCollapsed = false
 
     var body: some View {
         VStack(spacing: 14) {
@@ -16,10 +17,20 @@ struct PrismPanel: View {
                     .transition(.opacity)
             } else {
                 NowPlayingHeader(model: model)
+                if let title = model.musicTransitionWarning, !musicTransitionWarningCollapsed {
+                    MusicTransitionNotice(title: title) { musicTransitionWarningCollapsed = true }
+                }
+                if model.nowPlaying.bundleID == NowPlaying.music,
+                   let warning = ReplayControl.shared.musicEQWarning {
+                    Notice(symbol: "slider.horizontal.3", tint: .orange, text: warning)
+                }
                 if case .failed(let message) = model.status {
                     Notice(symbol: "exclamationmark.triangle.fill", tint: .orange, text: message)
                 } else if model.status == .capturePermissionDenied {
                     AudioCaptureNotice(permissionDenied: true)
+                } else if model.noAudioInput && model.nowPlaying.allowsOverlap && model.nowPlaying.isPlaying {
+                    Notice(symbol: "waveform.slash", tint: .orange,
+                           text: "Music reports playback, but Prism is receiving silence. Check whether the song is advancing in Music. If it’s stuck, pause and resume there.")
                 } else if model.noAudioInput {
                     AudioCaptureNotice(permissionDenied: false)
                 } else if model.nowPlaying.automationDenied {
@@ -32,7 +43,8 @@ struct PrismPanel: View {
                     }
                 }
             }
-            Footer(model: model, visibility: visibility)
+            Footer(model: model, visibility: visibility,
+                   musicTransitionWarningCollapsed: $musicTransitionWarningCollapsed)
         }
         .animation(.smooth(duration: 0.45), value: model.showsSetup)
         .padding(16)
@@ -333,6 +345,9 @@ private struct RowButton: View {
 private struct Footer: View {
     @Bindable var model: PrismModel
     let visibility: AppVisibility
+    @Binding var musicTransitionWarningCollapsed: Bool
+    var replay: ReplayControl = .shared
+    @State private var cacheNotice: String?
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -349,7 +364,32 @@ private struct Footer: View {
                 }
             }
             Spacer()
-            if !model.showsSetup { StatusLabel(model: model) }   // the setup page says it all
+            if !model.showsSetup, musicTransitionWarningCollapsed, model.musicTransitionWarning != nil {
+                Button {
+                    musicTransitionWarningCollapsed = false
+                } label: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("Show Music transition warning")
+                .accessibilityLabel("Show Music transition warning")
+            }
+            if !model.showsSetup {
+                if ReplayControl.available && replay.enabled && model.isOn { ReplayBadge(replay: replay) }
+                if let cacheNotice, replay.enabled {
+                    Text(cacheNotice)
+                        .font(.caption)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                        .accessibilityAddTraits(.updatesFrequently)
+                } else {
+                    StatusLabel(model: model)
+                }
+            }
             Menu {
                 if model.availableModels.count > 1 {
                     Picker("Separation Model", selection: Binding(
@@ -368,6 +408,10 @@ private struct Footer: View {
                         }
                     }
                     .pickerStyle(.inline)
+                }
+                if ReplayControl.available {
+                    Divider()
+                    ReplayMenu(replay: replay)
                 }
                 Divider()
                 Button("Performance…") {
@@ -397,6 +441,57 @@ private struct Footer: View {
             .accessibilityLabel("More")
             .glassEffect(.regular.interactive(), in: .circle)
             .fixedSize()
+        }
+        .onChange(of: model.separationModel) { _, selected in
+            guard ReplayControl.available, replay.enabled, !selected.isNative else {
+                cacheNotice = nil
+                return
+            }
+            let count = replay.storageSummary(for: selected.rawValue).readySongs
+            cacheNotice = count == 0 ? "\(selected.shortTitle) · No songs stored"
+                : "\(selected.shortTitle) · \(count) \(count == 1 ? "song" : "songs") ready"
+        }
+        .task(id: cacheNotice) {
+            guard cacheNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            cacheNotice = nil
+        }
+    }
+}
+
+/// Smart Cache actions for the track selected in the mixer.
+private struct ReplayMenu: View {
+    let replay: ReplayControl
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Menu("Smart Cache") {
+            if replay.enabled && replay.hasTrack {
+                if replay.status == "Cached" {
+                    Button("Use Live Processing for This Listen") { replay.processLive() }
+                }
+                if let version = replay.selectedVersion {
+                    if !replay.protectingTransitions && !replay.rebuildQueued {
+                        Button("Rebuild on Next Play") { replay.rebuild() }
+                    }
+                    Button(version.pinned ? "Unpin Version" : "Pin Version") {
+                        replay.pin(version.id)
+                    }
+                    Button("Remove Saved Version", role: .destructive) {
+                        replay.remove(version.id)
+                    }
+                }
+                if !replay.currentTrackExcluded {
+                    Button("Never Cache This Song", role: .destructive) { replay.exclude() }
+                }
+                if !replay.currentTrackExcluded || replay.selectedVersion != nil {
+                    Divider()
+                }
+            }
+            Button("Smart Cache Settings…") {
+                openSettings()
+                NSApp.activate()
+            }
         }
     }
 }
@@ -431,6 +526,7 @@ private struct StatusLabel: View {
                 .frame(width: 6, height: 6)
             Text(text)
                 .font(.caption.monospacedDigit())
+                .lineLimit(1)
                 .foregroundStyle(.secondary)
                 .contentTransition(.numericText())
         }
@@ -493,6 +589,45 @@ private struct Notice: View {
         }
         .padding(12)
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+    }
+}
+
+private struct MusicTransitionNotice: View {
+    let title: String
+    let collapse: () -> Void
+    @State private var showsInstructions = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Prism uses live processing while Song Transitions are enabled and keeps your saved versions.")
+                    .font(.caption)
+                DisclosureGroup("How to disable", isExpanded: $showsInstructions) {
+                    Text("In Music, go to Music → Settings → Playback and turn off Song Transitions.")
+                        .padding(.top, 4)
+                }
+                .font(.caption)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: collapse) {
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Collapse Music transition warning")
+            .accessibilityLabel("Collapse Music transition warning")
+        }
+        .padding(10)
+        .background(.orange.opacity(0.12), in: .rect(cornerRadius: 10))
     }
 }
 

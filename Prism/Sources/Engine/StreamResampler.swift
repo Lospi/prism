@@ -27,6 +27,20 @@ nonisolated final class StreamResampler {
         ratio = target / source
     }
 
+    /// Call only before the first conversion of a new stream, never on
+    /// interior silence. Both channels must be exactly silent to skip a frame.
+    @discardableResult
+    static func trimStartupPadding(_ stereo: inout [[Float]]) -> Int {
+        guard stereo.count == 2, stereo[0].count == stereo[1].count else { return 0 }
+        var start = 0
+        while start < stereo[0].count && stereo[0][start] == 0 && stereo[1][start] == 0 { start += 1 }
+        if start > 0 {
+            stereo[0].removeFirst(start)
+            stereo[1].removeFirst(start)
+        }
+        return start
+    }
+
     func reset() { converter.reset() }
 
     func process(_ blocks: [[Float]]) -> [[Float]] {

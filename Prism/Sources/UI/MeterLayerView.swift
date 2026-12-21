@@ -42,6 +42,9 @@ final class MeterHub {
     }
 
     func register(_ view: StemMeterNSView, slot: Int) {
+        // SwiftUI may revisit every row when the selected song changes.
+        // Keep the existing display link and its idle throttle in that case.
+        if entries.contains(where: { $0.view === view && $0.slot == slot }) { return }
         entries.removeAll { $0.view == nil || $0.view === view }
         entries.append(Entry(view: view, slot: slot))
         refreshLink()
@@ -175,11 +178,11 @@ final class MeterHub {
 final class StemMeterNSView: NSView {
     private let fill = CALayer()
     private let ghost = CALayer()
-    var color: NSColor = .systemPink { didSet { refreshColors() } }
+    var color: NSColor = .systemPink { didSet { if color != oldValue { refreshColors() } } }
     /// 0…1 fader position; the bright meter is post-fader, the ghost shows what's there regardless.
     /// Redrawn here because the hub skips meters whose level hasn't moved.
     var gain: CGFloat = 1 { didSet { if gain != oldValue { update(level: level) } } }
-    var audible = true { didSet { refreshColors(); update(level: level) } }
+    var audible = true { didSet { if audible != oldValue { refreshColors(); update(level: level) } } }
     private var level: CGFloat = 0
 
     override init(frame: NSRect) {
@@ -210,8 +213,10 @@ final class StemMeterNSView: NSView {
         let bounds = self.bounds
         ghost.frame = CGRect(x: 0, y: 0, width: bounds.width * level, height: bounds.height)
         fill.frame = CGRect(x: 0, y: 0, width: bounds.width * level * (audible ? gain : 0), height: bounds.height)
-        ghost.cornerRadius = bounds.height / 2
-        fill.cornerRadius = bounds.height / 2
+        if ghost.cornerRadius != bounds.height / 2 {
+            ghost.cornerRadius = bounds.height / 2
+            fill.cornerRadius = bounds.height / 2
+        }
     }
 
     private var visibilityObserver: NSObjectProtocol?

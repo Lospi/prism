@@ -15,7 +15,7 @@ xcodegen generate >/dev/null
 
 echo "▸ Archiving Prism $VERSION"
 xcodebuild -project Prism.xcodeproj -scheme Prism -configuration Release \
-  -derivedDataPath ../.build/Release -archivePath "$BUILD/Prism.xcarchive" archive -quiet
+  -derivedDataPath ../.build/Release -archivePath "$BUILD/Prism.xcarchive" PRISM_REPLAY= archive -quiet
 
 cat > "$BUILD/ExportOptions.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

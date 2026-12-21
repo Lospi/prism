@@ -1,5 +1,6 @@
 import AudioToolbox
 import CoreAudio
+import Synchronization
 import Foundation
 
 /// What to listen to.
@@ -40,6 +41,44 @@ nonisolated final class ProcessTap: @unchecked Sendable {
     private var procID: AudioDeviceIOProcID?
     /// The aggregate device the IO callback runs on.
     var deviceID: AudioObjectID { aggregateID }
+    // The worker snapshots only this atomic counter. HAL owns all other fields.
+    var inputGaps: Int { diagnostics.gaps.load(ordering: .acquiring) }
+    #if PRISM_REPLAY_AUDIT
+    // Take a consistent pair without spinning or blocking the audio callback.
+    var auditClock: (sample: Double, host: UInt64)? {
+        let before = diagnostics.sequence.load(ordering: .sequentiallyConsistent)
+        guard before != 0, before.isMultiple(of: 2) else { return nil }
+        let sample = diagnostics.sampleBits.load(ordering: .sequentiallyConsistent)
+        let host = diagnostics.host.load(ordering: .sequentiallyConsistent)
+        guard before == diagnostics.sequence.load(ordering: .sequentiallyConsistent) else { return nil }
+        return (Double(bitPattern: sample), host)
+    }
+    #endif
+    // One HAL writer. Read only after the IOProc has stopped.
+    private nonisolated final class Diagnostics: @unchecked Sendable {
+        let gaps = Atomic(0)
+        #if PRISM_REPLAY_AUDIT
+        let sequence = Atomic<UInt64>(0)
+        let sampleBits = Atomic<UInt64>(0)
+        let host = Atomic<UInt64>(0)
+        #endif
+        var unequalCallbacks = 0
+        var discontinuities = 0
+        var expectedSampleTime: Double?
+        var firstSignal: UInt64 = 0
+        var lastSignal: UInt64 = 0
+        var largestGap: UInt64 = 0
+        var peak: Float = 0
+        var invalid = false
+    }
+    private let diagnostics = Diagnostics()
+    #if PRISM_PLAYER_PROBE
+    var probeOutput: (first: UInt64, last: UInt64, largestGap: UInt64, peak: Float, invalid: Bool) {
+        (diagnostics.firstSignal, diagnostics.lastSignal, diagnostics.largestGap, diagnostics.peak, diagnostics.invalid)
+    }
+    var unequalCallbacks: Int { diagnostics.unequalCallbacks }
+    var discontinuities: Int { diagnostics.discontinuities }
+    #endif
     private let tapIsInterleaved: Bool
     private let tapChannels: Int
     /// Non-interleaved taps are copied here so the renderer sees one layout.
@@ -119,23 +158,49 @@ nonisolated final class ProcessTap: @unchecked Sendable {
     /// and the output device's buffers to fill.
     func start(_ render: @escaping Render) throws {
         let channels = tapChannels, interleaved = tapIsInterleaved, scratch = scratch
-        let block: AudioDeviceIOBlock = { _, inputData, _, outputData, _ in
+        let counters = diagnostics
+        let block: AudioDeviceIOBlock = { _, inputData, stamp, outputData, _ in
             let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
             let outputs = UnsafeMutableAudioBufferListPointer(outputData)
             var frames = 0
             if let first = outputs.first, first.mNumberChannels > 0 {
                 frames = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * Int(first.mNumberChannels))
             }
+            let outputFrames = frames
+            if stamp.pointee.mFlags.contains(.sampleTimeValid) {
+                let time = stamp.pointee.mSampleTime
+                #if PRISM_REPLAY_AUDIT
+                if stamp.pointee.mFlags.contains(.hostTimeValid) {
+                    counters.sequence.wrappingAdd(1, ordering: .sequentiallyConsistent)
+                    counters.sampleBits.store(time.bitPattern, ordering: .sequentiallyConsistent)
+                    counters.host.store(stamp.pointee.mHostTime, ordering: .sequentiallyConsistent)
+                    counters.sequence.wrappingAdd(1, ordering: .sequentiallyConsistent)
+                }
+                #endif
+                if let expected = counters.expectedSampleTime, abs(expected - time) >= 1 {
+                    counters.discontinuities += 1
+                    counters.gaps.add(1, ordering: .releasing)
+                }
+                counters.expectedSampleTime = time + Double(outputFrames)
+            }
             var source: UnsafePointer<Float>?
             var stride = max(channels, 1)
             if interleaved, let tap = inputs.last, let data = tap.mData {
                 stride = Int(max(tap.mNumberChannels, 1))
                 let inputFrames = Int(tap.mDataByteSize) / (MemoryLayout<Float>.size * stride)
+                if inputFrames != outputFrames {
+                    counters.unequalCallbacks += 1
+                    counters.gaps.add(1, ordering: .releasing)
+                }
                 frames = frames == 0 ? inputFrames : min(frames, inputFrames)
                 source = UnsafePointer(data.assumingMemoryBound(to: Float.self))
             } else if !interleaved, inputs.count >= channels, channels > 0 {
                 let planes = inputs.suffix(channels)
                 let inputFrames = Int(planes.first!.mDataByteSize) / MemoryLayout<Float>.size
+                if inputFrames != outputFrames {
+                    counters.unequalCallbacks += 1
+                    counters.gaps.add(1, ordering: .releasing)
+                }
                 frames = frames == 0 ? inputFrames : min(frames, inputFrames, 16_384 / channels)
                 for (c, plane) in planes.enumerated() {
                     guard let data = plane.mData?.assumingMemoryBound(to: Float.self) else { continue }
@@ -143,7 +208,28 @@ nonisolated final class ProcessTap: @unchecked Sendable {
                 }
                 source = UnsafePointer(scratch)
             }
+            if source == nil || frames != outputFrames { counters.gaps.add(1, ordering: .releasing) }
             render(source, stride, outputData, frames)
+            #if PRISM_PLAYER_PROBE
+            // Only aggregate measurements leave the callback. Never retain audio.
+            var peak: Float = 0
+            for buffer in outputs {
+                guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                for i in 0..<(Int(buffer.mDataByteSize) / MemoryLayout<Float>.size) {
+                    if !data[i].isFinite { counters.invalid = true; data[i] = 0 }
+                    peak = max(peak, abs(data[i]))
+                }
+            }
+            if peak > 0.0001 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if counters.firstSignal == 0 { counters.firstSignal = now }
+                if counters.lastSignal != 0 {
+                    counters.largestGap = max(counters.largestGap, now - counters.lastSignal)
+                }
+                counters.lastSignal = now
+                counters.peak = max(counters.peak, peak)
+            }
+            #endif
         }
         try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil, block), "Creating the IO callback")
         try Self.checkCapture(AudioDeviceStart(aggregateID, procID), "Starting audio")
