@@ -36,9 +36,7 @@ actor LocalTrack {
 @Observable final class ReplayLocalPlayer {
     static let shared = ReplayLocalPlayer()
     var model = SeparationModel.roformer
-    var progress: Double? {
-        didSet { ReplayScheduler.setImporting(progress != nil) }
-    }
+    var progress: Double?
     var notice = ""
     var track: LocalTrack?
     var gains: [Double] = []
@@ -65,12 +63,11 @@ actor LocalTrack {
     func prepare(_ url: URL, control: ReplayControl) {
         reset()
         let id = token, selected = model, store = control.store, limit = control.limit
-        let minutes = control.maxMinutes
         progress = 0
         job = Task.detached(priority: .utility) {
             do {
                 let file = try AVAudioFile(forReading: url)
-                guard file.length > 0, minutes == 0 || Double(file.length) / file.fileFormat.sampleRate <= Double(minutes) * 60
+                guard file.length > 0, file.fileFormat.sampleRate > 0, Double(file.length) / file.fileFormat.sampleRate <= 86_400
                 else { throw ReplayError.capacity }
                 let before = try store.queue.sync { try Set(store.open().1.entries.map(\.id)) }
                 let entry = try ReplayLocal.prepare(url: url, model: selected, store: store, limit: limit, progress: { fraction in

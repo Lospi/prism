@@ -39,7 +39,6 @@ nonisolated enum ReplayLocal {
         model: SeparationModel,
         store: ReplayStore = .shared,
         limit: Int64,
-        resumed: @Sendable (Int) -> Void = { _ in },
         progress: @Sendable (Double) -> Void = { _ in }
     ) throws -> ReplayEntry {
         try Task.checkCancellation()
@@ -103,8 +102,6 @@ nonisolated enum ReplayLocal {
             model: spec.model.rawValue,
             quality: spec.quality,
             continuous: false,
-            batteryUpgrades: false,
-            idleMinutes: 0,
             limit: limit
         )
         if lookup.replacingID != nil {
@@ -136,8 +133,7 @@ nonisolated enum ReplayLocal {
         guard separator.stemNames.count * 2 == spec.channels else { throw ReplayError.invalid }
 
         try Task.checkCancellation()
-        let resume = ReplayResume(separator, plan: spec.plan, intent: intent, weights: digest, store: store)
-        let streaming = StreamingSeparator(separator: resume, plan: spec.plan)
+        let streaming = StreamingSeparator(separator: separator, plan: spec.plan)
 
         var sent = 0
         var emitted = 0
@@ -202,8 +198,6 @@ nonisolated enum ReplayLocal {
         }
 
         committed = true
-        resume.complete()
-        resumed(resume.reused)
         let entry: ReplayEntry = try store.queue.sync {
             let catalog = try store.open().1
             let matching = catalog.entries.filter {

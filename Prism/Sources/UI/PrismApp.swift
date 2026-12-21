@@ -97,7 +97,7 @@ struct PrismApp: App {
         #if PRISM_REPLAY
         Settings {
             TabView {
-                Tab("Cache", systemImage: "internaldrive") { ReplaySettings() }
+                Tab("Smart Cache", systemImage: "internaldrive") { ReplaySettings() }
             }
         }
 

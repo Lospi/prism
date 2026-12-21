@@ -1,7 +1,6 @@
+import StemSeparation
 import SwiftUI
 
-/// Settings → Cache: Instant Replay's switches, storage limits and the list of cached songs.
-/// Shown only when the build offers Instant Replay at all (`ReplayControl.available`).
 struct ReplaySettings: View {
     @Bindable var replay: ReplayControl = .shared
     @State private var query = ""
@@ -14,37 +13,29 @@ struct ReplaySettings: View {
     var body: some View {
         if ReplayControl.available {
             Form {
-                overview
-                if !replay.message.isEmpty {
-                    Section {
-                        Label(replay.message, systemImage: "info.circle")
-                            .font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                smartCache
+                playback
+                storage
                 #if PRISM_REPLAY
                 ReplayLocalSection(control: replay)
                 #endif
-                services
-                playback
-                storage
-                modelStorage
-                songs
+                savedSongs
+                excludedSongs
             }
             .formStyle(.grouped)
             .frame(minWidth: 520, idealWidth: 560, minHeight: 480, idealHeight: 640)
-            .confirmationDialog("Turn off Instant Replay?", isPresented: $confirmingDisable) {
+            .confirmationDialog("Turn off Smart Cache?", isPresented: $confirmingDisable) {
                 Button("Disable and Keep Cache") { replay.disable(delete: false) }
                 Button("Disable and Delete Cache…", role: .destructive) { confirmingDelete = true }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Keeping the cache stops Prism reading and writing it, so you can turn Instant Replay back on later. Deleting removes the cached audio, fingerprints and song details.")
+                Text("Prism stops using saved versions while Smart Cache is off. You can keep them for later or delete the cache.")
             }
             .alert("Delete the whole cache?", isPresented: $confirmingDelete) {
                 Button("Delete Cache", role: .destructive) { replay.disable(delete: true) }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This removes every cached song, pinned ones included. It can't be undone.")
+                Text("This removes all saved versions, including pins, and resets song exclusions.")
             }
             .alert(clearing?.title ?? "", isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }),
                    presenting: clearing) { target in
@@ -53,10 +44,17 @@ struct ReplaySettings: View {
                     else { replay.clear(source: target.source) }
                 }
                 Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("Pinned songs are removed too. Prism may cache songs again on a later listen.")
+            } message: { target in
+                switch target {
+                case .all:
+                    Text("This removes all saved versions, including pins, and resets song exclusions.")
+                case .source:
+                    Text("This removes the source’s saved versions, including pins, and resets its song exclusions.")
+                case .model:
+                    Text("This removes the model’s saved versions, including pins. Prism may cache these songs again on a later listen.")
+                }
             }
-            .alert(confirmingSource.map { "Enable Instant Replay for \($0.name)?" } ?? "",
+            .alert(confirmingSource.map { "Enable Smart Cache for \($0.name)?" } ?? "",
                    isPresented: Binding(get: { confirmingSource != nil }, set: { if !$0 { confirmingSource = nil } }),
                    presenting: confirmingSource) { source in
                 Button("Enable \(source.name)") { confirmSource(source) }
@@ -73,96 +71,83 @@ struct ReplaySettings: View {
         }
     }
 
-    // MARK: - Sections
-
-    private var overview: some View {
+    private var smartCache: some View {
         Section {
             Toggle(isOn: Binding(get: { replay.enabled }, set: { on in
                 if on { replay.enabled = true } else { confirmingDisable = true }
             })) {
-                Text("Instant Replay")
-                Text("When you play a song again, Prism can reuse previously saved stems instead of separating it again.")
+                Text("Enable Smart Cache")
+                Text("Reuse saved stems when you listen to a song again.")
             }
             .tint(Palette.accent)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Stems are saved encrypted on this Mac only, with no offline playback, export or sync. Prism prepares local files in full before adding them to the list.")
+            Group {
+                ServiceToggle(name: ReplaySource.music.name, isOn: $replay.music,
+                              permitted: ReplayControl.musicAllowed, temporaryCache: isTemporaryCache) {
+                    confirmingSource = .music
+                }
+                ServiceToggle(name: ReplaySource.spotify.name, isOn: $replay.spotify,
+                              permitted: ReplayControl.spotifyAllowed, temporaryCache: isTemporaryCache) {
+                    confirmingSource = .spotify
+                }
+            }
+            .disabled(!replay.enabled)
+            if !replay.message.isEmpty {
+                Label(replay.message, systemImage: "info.circle")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text("Smart Cache")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Prism encrypts saved stems on this Mac. Service versions require a complete listen and Automation access to verify playback in the selected app.")
                 #if PRISM_LOCAL_ENCLAVE
                 if !isTemporaryCache {
-                    if servicesAvailable {
-                        Text("This beta uses the Secure Enclave on this Mac. The login Keychain holds a hardware-protected reference.")
-                    } else {
-                        Text("This local beta uses the Secure Enclave on this Mac. The login Keychain holds a hardware-protected reference. Choose the same file after relaunch to reuse its stems.")
-                    }
+                    Text("The login Keychain holds a Secure Enclave reference for this Mac’s cache.")
                 }
-                if servicesAvailable {
-                    Text("Prism checks the recording and position before every replay and returns to live separation whenever it isn’t sure. Any delay from earlier live processing can remain until a pause or skip.")
-                }
-                #else
-                Text("Prism checks the recording and position before every replay and returns to live separation whenever it isn’t sure. Any delay from earlier live processing can remain until a pause or skip.")
                 #endif
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-        } header: {
-            HStack(spacing: 6) {
-                Text("Instant Replay")
-                Text("Beta")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Palette.accent.opacity(0.18), in: .capsule)
-                    .foregroundStyle(Palette.accent)
-            }
-            .accessibilityElement(children: .combine)
         }
-    }
-
-    private var services: some View {
-        Section {
-            ServiceToggle(name: ReplaySource.music.name, isOn: $replay.music,
-                          permitted: ReplayControl.musicAllowed, temporaryCache: isTemporaryCache) {
-                confirmingSource = .music
-            }
-            ServiceToggle(name: ReplaySource.spotify.name, isOn: $replay.spotify,
-                          permitted: ReplayControl.spotifyAllowed, temporaryCache: isTemporaryCache) {
-                confirmingSource = .spotify
-            }
-        } header: {
-            Text("Sources")
-        } footer: {
-            Text(servicesFooter)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .disabled(!replay.enabled)
     }
 
     private var playback: some View {
         Section("Playback") {
-            Toggle(isOn: $replay.continuous) {
-                Text("Continuous Playback")
-                Text("Keeps the same delay for cached and uncached songs, instead of catching up on cached ones.")
+            Picker("Timing", selection: $replay.continuous) {
+                Text("Continuous Playback").tag(true)
+                Text("Instant Replay").tag(false)
             }
-            Toggle(isOn: $replay.batteryUpgrades) {
-                Text("Upgrade Quality on Battery")
-                Text("Allow automatic quality upgrades while unplugged. Low Power Mode always pauses background processing.")
+            .disabled(!replay.enabled)
+            Text(replay.continuous
+                 ? "Keep delay consistent across saved and unsaved songs for the selected model and latency preset."
+                 : "Minimize delay when using saved stems. Switching to a song that needs live processing may require buffering.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if replay.enabled && !replay.continuous {
+                ReplayWaitEstimates()
             }
-            Picker("Release Model After", selection: $replay.idleMinutes) {
-                ForEach(Self.options([5, 10, 15, 30, 60], including: replay.idleMinutes), id: \.self) { minutes in
-                    Text(minutes == 0 ? "Never" : "\(minutes) min idle").tag(minutes)
-                }
+            if let warning = replay.musicEQWarning {
+                Label(warning, systemImage: "slider.horizontal.3")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .help("Frees the separation model's memory after this long without an uncached song.")
+            if replay.protectingTransitions {
+                Label("Crossfade or AutoMix is enabled in Music. Prism uses live processing and keeps your saved versions. Smart Cache resumes at the next eligible start after you turn off Song Transitions in Music.",
+                      systemImage: "info.circle")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .disabled(!replay.enabled)
     }
 
     private var storage: some View {
-        Section("Storage") {
+        let summary = replay.storageSummary()
+        let capacity = Double(replay.limit)
+        let usage = min(1, Double(summary.bytes) / capacity)
+        return Section {
             LabeledContent("Used") {
-                Text("\(Self.bytes(usedBytes)) of \(replay.capacityGB) GB · \(songCount)")
+                Text("\(Self.bytes(summary.bytes)) of \(Self.bytes(replay.limit))")
                     .monospacedDigit()
             }
             Gauge(value: usage) { EmptyView() }
@@ -175,118 +160,93 @@ struct ReplaySettings: View {
                     Text("\(gb) GB").tag(gb)
                 }
             }
-            Picker("Longest Song to Cache", selection: $replay.maxMinutes) {
-                ForEach(Self.options([10, 20, 30, 60, 0], including: replay.maxMinutes), id: \.self) { minutes in
-                    Text(minutes == 0 ? "Unlimited" : "\(minutes) min").tag(minutes)
-                }
-            }
-            LabeledContent("Hit Rate", value: replay.hitRate.formatted(.percent.precision(.fractionLength(0))))
-            LabeledContent("Processing Saved", value: Self.duration(replay.secondsSaved))
-                .help("Estimated separation time Prism skipped by replaying cached songs.")
-        }
-        .disabled(!replay.enabled)
-    }
-
-    private var supported: [SeparationModel] { [.roformer, .instHQ3] }
-
-    private var modelStorage: some View {
-        Section {
+            .disabled(!replay.enabled)
             ForEach(supported) { model in
-                let versions = replay.entries.filter { $0.model == model.rawValue }
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(model.shortTitle)
-                        Text(countLabel(replay.songCount(for: model.rawValue)))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(Self.bytes(versions.reduce(0) { $0 + $1.bytes }))
-                        .monospacedDigit()
-                    Menu {
-                        Button("Show Versions") { query = ""; filter = model.rawValue }
-                        Divider()
-                        Button("Clear Model Cache…", role: .destructive) { clearing = .model(model) }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .disabled(versions.isEmpty)
-                    .accessibilityLabel("Manage \(model.shortTitle) cache")
-                }
+                LabeledContent(model.shortTitle, value: Self.bytes(replay.storageSummary(for: model.rawValue).bytes))
             }
         } header: {
-            Text("Storage by Model")
+            Text("Storage")
         } footer: {
-            Text("Each model saves its own version. Switching models keeps existing versions. All models share the storage limit.")
+            Text("All models share this limit. Apple Music and Spotify versions expire seven days after saving, including pinned versions. Local files have no time expiry. Pin a version to protect it from space-based eviction.")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private var songs: some View {
-        Section {
-            if replay.entries.isEmpty {
-                Text(replay.enabled ? "Cached songs from prepared local files and enabled sources appear here." : "Turn on Instant Replay to start caching songs.")
-                    .font(.callout)
+    private var savedSongs: some View {
+        let summary = replay.storageSummary()
+        let sources = Dictionary(grouping: filtered, by: \.source)
+        return Section {
+            if summary.storedVersions == 0 {
+                Text(replay.enabled ? "Songs appear after a complete listen or after you prepare a local file." : "Turn on Smart Cache to save songs.")
                     .foregroundStyle(.secondary)
             } else {
                 Picker("Model", selection: $filter) {
                     Text("All Models").tag("")
                     ForEach(supported) { Text($0.shortTitle).tag($0.rawValue) }
                 }
-                TextField("Search", text: $query, prompt: Text("Search title or artist"))
+                TextField("Search Saved Songs", text: $query, prompt: Text("Title or artist"))
                     .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Search cached songs")
-                if filtered.isEmpty {
-                    Text("No cached songs match the current filters.")
-                        .font(.callout)
+                if sources.isEmpty {
+                    Text("No saved songs match the current filters.")
                         .foregroundStyle(.secondary)
                 }
-                ForEach(filtered, id: \.id) { entry in
-                    HStack {
-                        EntryRow(entry: entry, playing: entry.id == replay.currentID,
-                                 pin: { replay.pin(entry.id) }, remove: { replay.remove(entry.id) })
-                        Menu {
-                            Button("Pin All Versions") { replay.pinAll(entry.id) }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .accessibilityLabel("Manage \(entry.title)")
+                ForEach(sources.keys.sorted(), id: \.self) { source in
+                    if let versions = sources[source] {
+                        SavedSourceGroup(source: source, versions: versions, replay: replay)
                     }
                 }
             }
         } header: {
             HStack {
-                Text("Cached Songs")
+                Text("Saved Songs")
                 Spacer()
+                Text(counts(songs: summary.storedSongs, versions: summary.storedVersions))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 Menu("Clear") {
-                    Button("Clear Local Files…") { clearing = .source(.local) }
-                    Button("Clear \(ReplaySource.music.name)…") { clearing = .source(.music) }
-                    Button("Clear \(ReplaySource.spotify.name)…") { clearing = .source(.spotify) }
-                    Divider()
+                    ForEach(ReplaySource.allCases, id: \.self) { source in
+                        if replay.entries.contains(where: { $0.source == source.rawValue }) ||
+                            replay.exclusions.contains(where: { $0.source == source.rawValue }) {
+                            Button("Clear \(source.name)…") { clearing = .source(source) }
+                        }
+                    }
+                    ForEach(supported) { model in
+                        if replay.entries.contains(where: { $0.model == model.rawValue }) {
+                            Button("Clear \(model.shortTitle) Versions…") { clearing = .model(model) }
+                        }
+                    }
                     Button("Clear All…", role: .destructive) { clearing = .all }
                 }
                 .menuStyle(.button)
                 .fixedSize()
-                // Keep Clear All available for exclusions and unreadable catalogs.
+                .accessibilityLabel("Clear saved songs")
             }
         }
     }
 
-    // MARK: - Derived values
-
-    private var isTemporaryCache: Bool { replay.store !== ReplayStore.shared }
-    private var servicesAvailable: Bool { ReplayControl.musicAllowed || ReplayControl.spotifyAllowed }
-
-    private var servicesFooter: String {
-        if servicesAvailable {
-            "Each service requires separate opt-in and keeps its own cache. Enable a service only if you have permission. Provider terms may restrict retention. Prism can upgrade quality for the same model only while you listen, never offline. Encrypted stems expire after 7 days, including pins. No offline playback or export. Browsers, other apps and All Mac Audio always use live separation."
-        } else {
-            "Each service keeps its own cache. Browsers, other apps and All Mac Audio always use live separation."
+    private var excludedSongs: some View {
+        Section("Excluded Songs") {
+            if replay.exclusions.isEmpty {
+                Text("No songs excluded.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(replay.exclusions) { exclusion in
+                let title = exclusion.title.flatMap { $0.isEmpty ? nil : $0 } ?? exclusion.trackID
+                let artist = exclusion.artist ?? ""
+                let source = ReplaySource.name(for: exclusion.source)
+                LabeledContent {
+                    Button("Allow Caching") { replay.restore(exclusion) }
+                        .accessibilityLabel("Allow caching \(title) from \(source)")
+                } label: {
+                    Text(title)
+                    Text(artist.isEmpty ? source : "\(artist) · \(source)")
+                }
+            }
         }
     }
+
+    private var isTemporaryCache: Bool { replay.store !== ReplayStore.shared }
+    private var supported: [SeparationModel] { [.roformer, .instHQ3] }
 
     private func confirmSource(_ source: ReplaySource) {
         guard replay.enabled, !isTemporaryCache else { return }
@@ -301,48 +261,34 @@ struct ReplaySettings: View {
     }
 
     private static func optInExplanation(for source: ReplaySource) -> String {
-        "\(source.name)’s terms may restrict retaining audio or derived stems. Only enable \(source.name) if you have permission to do so. Instant Replay caches \(source.name) only during selected listening, with no offline playback or export. Encrypted stems expire after 7 days, including pins. Automatic quality upgrades run only during authorized listening, never offline."
+        "\(source.name)’s terms may restrict retention of audio or stems. Enable caching only if you have permission. Prism uses encrypted stems only during authorized playback in \(source.name), and they expire seven days after saving."
     }
 
     private var filtered: [ReplayEntry] {
-        let needle = query.trimmingCharacters(in: .whitespaces)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date()
         return replay.entries.filter {
+            $0.isComplete && !$0.isExpired(at: now) &&
             (filter.isEmpty || $0.model == filter) &&
             (needle.isEmpty || $0.title.localizedStandardContains(needle) || $0.artist.localizedStandardContains(needle))
         }
     }
 
-    private var usedBytes: Int64 { replay.entries.reduce(0) { $0 + $1.bytes } }
-
-    private var usage: Double {
-        let capacity = Double(replay.capacityGB) * 1_000_000_000
-        return capacity > 0 ? min(1, Double(usedBytes) / capacity) : 0
+    private func counts(songs: Int, versions: Int) -> String {
+        "\(songs) \(songs == 1 ? "song" : "songs") · \(versions) \(versions == 1 ? "version" : "versions")"
     }
 
-    private func countLabel(_ count: Int) -> String { count == 1 ? "1 song" : "\(count) songs" }
-
-    private var songCount: String {
-        let versions = replay.entries.count
-        return "\(countLabel(replay.songCount())) · \(versions) \(versions == 1 ? "version" : "versions")"
-    }
-
-    /// The standard choices, plus the stored value if it isn't one of them, so the picker never shows blank.
     private static func options(_ standard: [Int], including current: Int) -> [Int] {
-        standard.contains(current) ? standard : (standard + [current]).sorted { ($0 == 0 ? .max : $0) < ($1 == 0 ? .max : $1) }
+        standard.contains(current) ? standard : (standard + [current]).sorted()
     }
 
     static func bytes(_ count: Int64) -> String { count.formatted(.byteCount(style: .file)) }
-
-    private static func duration(_ seconds: Double) -> String {
-        guard seconds >= 60 else { return "\(Int(seconds.rounded())) s" }
-        return Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
-    }
 }
 
 // MARK: - Sources
 
-/// The two services Instant Replay supports, keyed by the bundle identifiers `ReplayEntry.source` uses.
-enum ReplaySource: String {
+/// The sources Smart Cache supports, keyed by the bundle identifiers `ReplayEntry.source` uses.
+enum ReplaySource: String, CaseIterable {
     case music = "com.apple.Music"
     case spotify = "com.spotify.client"
     case local = "local"
@@ -351,7 +297,7 @@ enum ReplaySource: String {
         switch self {
         case .music: "Apple Music"
         case .spotify: "Spotify"
-        case .local: "Local file"
+        case .local: "Local Files"
         }
     }
 
@@ -431,15 +377,52 @@ private struct ServiceToggle: View {
     }
 }
 
+private struct SavedSourceGroup: View {
+    let source: String
+    let versions: [ReplayEntry]
+    let replay: ReplayControl
+    @State private var isExpanded = true
+
+    var body: some View {
+        let songs = Dictionary(grouping: versions, by: \.trackID)
+        let tracks = songs.values.compactMap { $0.first }.sorted { lhs, rhs in
+            let order = lhs.title.localizedStandardCompare(rhs.title)
+            return order == .orderedSame ? lhs.trackID < rhs.trackID : order == .orderedAscending
+        }
+        DisclosureGroup(isExpanded: $isExpanded) {
+            ForEach(tracks, id: \.trackID) { track in
+                DisclosureGroup {
+                    ForEach(songs[track.trackID, default: []]) { entry in
+                        EntryRow(entry: entry, musicEQKey: replay.musicEQKey, playing: entry.id == replay.currentID && replay.status == "Cached",
+                                 pin: { replay.pin(entry.id) }, remove: { replay.remove(entry.id) })
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.title.isEmpty ? "Unknown Song" : track.title)
+                        if !track.artist.isEmpty {
+                            Text(track.artist)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        } label: {
+            LabeledContent(ReplaySource.name(for: source), value: songs.count == 1 ? "1 song" : "\(songs.count) songs")
+        }
+    }
+}
+
 private struct EntryRow: View {
     let entry: ReplayEntry
+    let musicEQKey: String?
     let playing: Bool
     let pin: () -> Void
     let remove: () -> Void
 
-    private var isServiceEntry: Bool {
-        entry.source == ReplaySource.music.rawValue || entry.source == ReplaySource.spotify.rawValue
-    }
+    private var title: String { modelName(entry.model) }
+    private var isServiceEntry: Bool { ReplayEntry.serviceSources.contains(entry.source) }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -448,20 +431,13 @@ private struct EntryRow: View {
                     if playing {
                         Image(systemName: "speaker.wave.2.fill")
                             .foregroundStyle(Palette.accent)
-                            .imageScale(.small)
                             .accessibilityHidden(true)
                     }
-                    Text(entry.title.isEmpty ? "Unknown Song" : entry.title)
-                        .lineLimit(1)
+                    Text(title)
                 }
-                Text(entry.artist.isEmpty ? ReplaySource.name(for: entry.source) : "\(entry.artist) · \(ReplaySource.name(for: entry.source))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Text("\(modelName(entry.model)) · \(ReplaySettings.bytes(entry.bytes))" + (entry.model == SeparationModel.roformer.rawValue ? " · \(entry.quality)" : ""))
+                Text(details)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)
             .accessibilityValue(playing ? "Playing" : "")
@@ -471,56 +447,150 @@ private struct EntryRow: View {
                     .foregroundStyle(entry.pinned ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.secondary))
             }
             .buttonStyle(.borderless)
-            .help(entry.pinned ? "Unpin song" : (isServiceEntry ? "Pin: protect from space eviction until 7-day expiry" : "Pin: keep this song when space runs out"))
-            .accessibilityLabel(entry.pinned ? "Unpin \(entry.title)" : "Pin \(entry.title)")
+            .help(entry.pinned ? "Unpin Version" : "Pin Version")
+            .accessibilityLabel(entry.pinned ? "Unpin \(title) version" : "Pin \(title) version")
             .accessibilityAddTraits(entry.pinned ? .isSelected : [])
             Button(action: remove) {
                 Image(systemName: "trash").foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
-            .help("Remove from Cache")
-            .accessibilityLabel("Remove \(entry.title) from Cache")
+            .help("Remove Saved Version")
+            .accessibilityLabel("Remove saved \(title) version")
         }
         .contextMenu {
-            Button(entry.pinned ? "Unpin Song" : "Pin Song", action: pin)
-            Button("Remove from Cache", role: .destructive, action: remove)
+            Button(entry.pinned ? "Unpin Version" : "Pin Version", action: pin)
+            Button("Remove Saved Version", role: .destructive, action: remove)
         }
+    }
+
+    private var details: String {
+        var parts = [ReplaySettings.bytes(entry.bytes)]
+        if entry.model == SeparationModel.roformer.rawValue { parts.append(entry.quality) }
+        if entry.source == NowPlaying.music {
+            if entry.musicEQKey == "off" {
+                parts.append("EQ off")
+            } else if let name = NowPlaying.musicEQName(entry.musicEQKey) {
+                parts.append("EQ · " + name)
+            } else {
+                parts.append("EQ unknown · unavailable")
+            }
+            if entry.musicEQKey != nil, musicEQKey != nil, !entry.matchesMusicEQ(musicEQKey) {
+                parts.append("Different EQ")
+            }
+        }
+        if isServiceEntry, let created = entry.createdAt {
+            let expiry = created.addingTimeInterval(ReplayEntry.serviceLifetime)
+            parts.append("Expires \(expiry.formatted(date: .abbreviated, time: .shortened))")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
 // MARK: - Panel indicator
 
-/// A compact Instant Replay state for the mixer footer: Live, Syncing, Cached, Caching or Upgrading.
 struct ReplayBadge: View {
     let replay: ReplayControl
+    @State private var showingDetails = false
 
     var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: symbol)
-                .imageScale(.small)
-                .contentTransition(.symbolEffect(.replace))
-            Text(replay.status)
+        Button {
+            showingDetails.toggle()
+        } label: {
+            Label(status, systemImage: symbol)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(status == "Cached" ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(.quaternary.opacity(0.5), in: .capsule)
+                .contentShape(.capsule)
         }
-        .font(.caption2.weight(.medium))
-        .foregroundStyle(replay.status == "Cached" ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.secondary))
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(.quaternary.opacity(0.5), in: .capsule)
+        .buttonStyle(.plain)
         .fixedSize()
-        .help(replay.message.isEmpty ? "Instant Replay: \(replay.status)" : replay.message)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Instant Replay")
-        .accessibilityValue(replay.message.isEmpty ? replay.status : "\(replay.status). \(replay.message)")
-        .animation(.default, value: replay.status)
+        .help(explanation)
+        .accessibilityLabel("Smart Cache")
+        .accessibilityValue(status)
+        .accessibilityHint(explanation)
+        .popover(isPresented: $showingDetails, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(status).font(.headline)
+                Text(explanation)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(width: 248, alignment: .leading)
+        }
+    }
+
+    private var status: String {
+        switch replay.status {
+        case "Cached": "Cached"
+        case "Caching": "Caching"
+        default: "Live"
+        }
     }
 
     private var symbol: String {
-        switch replay.status {
+        switch status {
         case "Cached": "bolt.fill"
         case "Caching": "record.circle"
-        case "Upgrading": "arrow.up.circle"
-        case "Syncing": "arrow.triangle.2.circlepath"
         default: "waveform"
+        }
+    }
+
+    private var explanation: String {
+        switch status {
+        case "Cached":
+            "Prism is playing previously saved stems for this version."
+        case "Caching":
+            "Prism is separating live audio and saving stems for this version after a complete listen."
+        default:
+            if replay.protectingTransitions {
+                "Prism uses live processing while Crossfade or AutoMix is enabled in Music."
+            } else if replay.currentTrackExcluded {
+                "Prism is separating live audio because this song is excluded from Smart Cache."
+            } else if replay.rebuildQueued {
+                "Prism is separating live audio. A replacement is queued for the next eligible complete listen."
+            } else if replay.hasTrack && !replay.message.isEmpty {
+                "Prism uses live processing. \(replay.message)"
+            } else {
+                "Prism is separating live audio without saving this listen."
+            }
+        }
+    }
+}
+
+private struct ReplayWaitEstimates: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { _ in
+            let condition = LiveBufferCondition.current()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Estimated pause when returning to Live").fontWeight(.medium)
+                ForEach(LatencyMode.allCases) { mode in
+                    row(.roformer, preset: mode.title, plan: mode.plan, condition: condition)
+                }
+                row(.instHQ3, plan: SeparationModel.hq3Plan, condition: condition)
+                Text("Estimates use recent processing times when available and assume no saved audio is left to play. Buffered audio can shorten the pause. Heavy load can extend it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func row(_ model: SeparationModel, preset: String? = nil, plan: StreamingPlan,
+                     condition: LiveBufferCondition) -> some View {
+        let rate = StreamingSeparator.sampleRate
+        let key = LiveBufferProfiles.key(model: model.rawValue, context: plan.context, step: plan.step,
+                                         lookahead: plan.lookahead, crossfade: plan.crossfade)
+        let seconds = LiveBufferPolicy.estimatedReplayWait(
+            step: Double(plan.step) / rate,
+            overlap: Double(plan.lookahead + plan.crossfade) / rate,
+            maximumStep: Double(plan.maximumStep) / rate,
+            condition: condition, history: LiveBufferProfiles.shared.estimate(key: key, condition: condition))
+        let title = preset.map { "\(model.shortTitle) · \($0)" } ?? model.shortTitle
+        return LabeledContent(title) {
+            Text("\(seconds, format: .number.precision(.fractionLength(1))) s").monospacedDigit()
         }
     }
 }
