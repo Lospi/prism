@@ -56,7 +56,7 @@ enum ReplayLocalBench {
                 defer { try? FileManager.default.removeItem(at: root) }
                 let key = SymmetricKey(size: .bits256)
                 let renamed = root.appending(path: "renamed." + url.pathExtension)
-                if args.contains("--resume") {
+                if args.contains("--cancel") {
                     let store = ReplayStore(root: root, vault: try ReplayVault(root: root, key: key))
                     let interrupted = Task.detached {
                         try ReplayLocal.prepare(url: url, model: model, store: store, limit: 2_000_000_000, progress: { value in
@@ -78,14 +78,7 @@ enum ReplayLocalBench {
                     let store = ReplayStore(root: root, vault: vault)
                     if file == renamed { try FileManager.default.copyItem(at: url, to: renamed) }
                     let began = ContinuousClock.now
-                    let reused = Atomic(0)
-                    let entry = try ReplayLocal.prepare(url: file, model: model, store: store, limit: 2_000_000_000,
-                        resumed: { reused.store($0, ordering: .releasing) })
-                    if first == nil && args.contains("--resume") {
-                        let windows = reused.load(ordering: .acquiring)
-                        print("Verified and reused windows", windows)
-                        guard windows > 0, !FileManager.default.fileExists(atPath: store.resumeRoot.path) else { throw ReplayError.invalid }
-                    }
+                    let entry = try ReplayLocal.prepare(url: file, model: model, store: store, limit: 2_000_000_000)
                     print(first == nil ? "Prepared" : "Reopened", ContinuousClock.now - began)
                     guard first == nil || first == entry.id, try store.queue.sync(execute: { try store.open().1.entries.count }) == 1
                     else { throw ReplayError.invalid }

@@ -113,6 +113,10 @@ enum LiveTest {
             }
             let stats = engine.stats
             engine.stop()
+            for chunk in engine.drainChunkRecords() {
+                print(String(format: "Chunk %.3f s, processed %.3f s, headroom %.3f s",
+                             chunk.emitted, chunk.total, chunk.headroom))
+            }
             print(String(format: "Model %d ms per step (%.0f%% load), underruns %d, reported delay up to %.2f s",
                          stats.chunkMilliseconds, stats.load * 100, stats.underruns, maxLatency))
 
@@ -176,13 +180,16 @@ enum LiveTest {
         func decimate(_ x: [Float]) -> [Float] { stride(from: 0, to: x.count - factor, by: factor).map { x[$0] } }
         let s = decimate(signal), r = Array(decimate(reference).dropFirst(44_100 / factor).prefix(10 * 44_100 / factor))
         let skip = 44_100 / factor
-        guard s.count > r.count else { return nil }
+        guard !r.isEmpty, s.count > r.count else { return nil }
         let lags = s.count - r.count
         var correlation = [Float](repeating: 0, count: lags)
         vDSP_conv(s, 1, r, 1, &correlation, 1, vDSP_Length(lags), vDSP_Length(r.count))
-        guard let best = correlation.indices.max(by: { correlation[$0] < correlation[$1] }) else { return nil }
+        // A silent tap has no valid peak. Restrict the search to nonnegative
+        // track offsets so a missing recording cannot form an inverted range.
+        guard let best = correlation.indices.dropFirst(skip).max(by: { correlation[$0] < correlation[$1] }),
+              correlation[best] > 0 else { return nil }
         let coarse = (best - skip) * factor
-        var bestLag = coarse, bestScore = -Float.infinity
+        var bestLag: Int?, bestScore: Float = 0
         let window = Array(reference[44_100 ..< min(reference.count, 44_100 * 6)])
         for lag in max(0, coarse - 2 * factor)...(coarse + 2 * factor) {
             guard lag + 44_100 + window.count <= signal.count else { continue }

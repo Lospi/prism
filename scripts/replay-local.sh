@@ -9,8 +9,9 @@ probe=false
 for option in "$@"; do
   case "$option" in
     --services) services=true ;;
+    --audit) flags+=" PRISM_REPLAY_AUDIT"; destination="$PWD/.build/audit-beta" ;;
     --player-probe) probe=true ;;
-    *) echo "Usage: $0 [--services [--player-probe]]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--audit] [--services [--player-probe]]" >&2; exit 2 ;;
   esac
 done
 if $services; then flags+=" PRISM_SERVICE_REPLAY"; fi

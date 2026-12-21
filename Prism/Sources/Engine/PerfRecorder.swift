@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import IOKit
 import StemSeparation
@@ -44,10 +45,21 @@ final class PerfRecorder {
         var overloads: Int?
         /// Every few seconds: GPU share by app (excluding Prism), from the driver's per-client accounting.
         var gpuApps: [String: Double]?
+        /// Audited builds only: the same per-app share over a ~1 s window ending at `time`, so a single
+        /// slow inference can be matched to whoever held the GPU while it ran. At most a few apps.
+        var gpuAppsFine: [String: Double]?
+        /// Seconds the `gpuAppsFine` window covered.
+        var gpuAppsFineWindow: Double?
         var latency: Double
         var underruns: Int
+        var interruptions: Int?
+        var interruptedSeconds: Double?
+        var replaySelected: Bool?
         var mode: String
         var playing: Bool
+        #if PRISM_REPLAY_AUDIT
+        var audit: LiveEngine.AuditSample?
+        #endif
     }
 
     nonisolated struct Chunk: Codable, Identifiable, Sendable {
@@ -77,6 +89,14 @@ final class PerfRecorder {
         var cacheMemory: Int
         var peakMemory: Int?
         var afterRestart: Bool?
+        /// Seconds the worker sat idle before this chunk started (largest within an aggregated window).
+        var idleBefore: Double?
+        /// Chunks thrown away before this one (summed within an aggregated window).
+        var discardedChunks: Int?
+        /// The chunk was priming the buffer after a recovery.
+        var recoveryPriming: Bool?
+        /// The buffer depth the engine was aiming for, seconds.
+        var targetSeconds: Double?
     }
 
     nonisolated struct Event: Codable, Identifiable, Sendable {
@@ -97,6 +117,7 @@ final class PerfRecorder {
     @ObservationIgnored private(set) var samples: [SystemSample] = []
     @ObservationIgnored private(set) var events: [Event] = []
     private(set) var snapshot = Snapshot(analysis: nil, windowChunks: [], windowSamples: [])
+    @ObservationIgnored private var logSession: URL?
     private(set) var fileURL: URL?
 
     @ObservationIgnored private var nextID = 0
@@ -106,6 +127,7 @@ final class PerfRecorder {
     @ObservationIgnored private var lastSampleMonotonic: ContinuousClock.Instant?
     @ObservationIgnored private var lastCPU: Double?
     @ObservationIgnored private var lastCumulativeGPU = 0.0
+    @ObservationIgnored private var lastInterruptions = 0
     @ObservationIgnored private var lastUnderruns = 0
     @ObservationIgnored private var lastOverloads = 0
     @ObservationIgnored private var pendingCallback: LiveEngine.CallbackReport?
@@ -143,6 +165,8 @@ final class PerfRecorder {
             let sampledAt: ContinuousClock.Instant
             let gpuDevice: Double?
             let gpuApps: [String: Double]?
+            let gpuAppsFine: [String: Double]?
+            let gpuAppsFineWindow: Double?
             let thermal: String
             let lowPower: Bool
             let load: Double
@@ -154,6 +178,14 @@ final class PerfRecorder {
         private var accelerators: [io_service_t] = []
         private var lastGPUTimes: [String: UInt64] = [:]
         private var lastGPUTimesAt: ContinuousClock.Instant?
+        private var lastFineTimes: [String: UInt64] = [:]
+        private var lastFineTimesAt: ContinuousClock.Instant?
+        #if PRISM_REPLAY_AUDIT
+        /// Audited builds walk the per-client registry every second (one walk serves both windows).
+        private static let fineInterval: Double? = 0.9
+        #else
+        private static let fineInterval: Double? = nil
+        #endif
 
         deinit {
             for service in accelerators { IOObjectRelease(service) }
@@ -163,6 +195,8 @@ final class PerfRecorder {
             queue.async { [self] in
                 lastGPUTimes = [:]
                 lastGPUTimesAt = nil
+                lastFineTimes = [:]
+                lastFineTimesAt = nil
             }
         }
 
@@ -175,23 +209,30 @@ final class PerfRecorder {
                 let monotonicNow = ContinuousClock.now
                 let gpuDevice = readGPUUtilization()
                 var gpuApps: [String: Double]?
+                var gpuAppsFine: [String: Double]?
+                var gpuAppsFineWindow: Double?
                 if includeApps {
                     let elapsed = lastGPUTimesAt.map { (monotonicNow - $0).seconds }
-                    if elapsed == nil || elapsed! >= 5 {
+                    let coarseDue = elapsed == nil || elapsed! >= 5
+                    let fineElapsed = lastFineTimesAt.map { (monotonicNow - $0).seconds }
+                    let fineDue = Self.fineInterval.map { interval in fineElapsed.map { $0 >= interval } ?? true } ?? false
+                    if coarseDue || fineDue {
                         let times = readGPUTimeByApp()
-                        if let elapsed, elapsed >= 5, elapsed < 30 {
-                            var shares: [String: Double] = [:]
-                            for (app, time) in times where app != "Prism" {
-                                // Ignore decreasing counters when a GPU client restarts.
-                                if let previous = lastGPUTimes[app], time >= previous {
-                                    let share = Double(time - previous) / 1e9 / elapsed
-                                    if share > 0.01 { shares[app] = min(share, 1) }
-                                }
+                        if coarseDue {
+                            if let elapsed, elapsed >= 5, elapsed < 30 {
+                                gpuApps = Self.shares(times, since: lastGPUTimes, over: elapsed, floor: 0.01, limit: nil)
                             }
-                            gpuApps = shares
+                            lastGPUTimes = times
+                            lastGPUTimesAt = monotonicNow
                         }
-                        lastGPUTimes = times
-                        lastGPUTimesAt = monotonicNow
+                        if fineDue {
+                            if let fineElapsed, fineElapsed < 5 {
+                                gpuAppsFine = Self.shares(times, since: lastFineTimes, over: fineElapsed, floor: 0.02, limit: 4)
+                                gpuAppsFineWindow = (fineElapsed * 1000).rounded() / 1000
+                            }
+                            lastFineTimes = times
+                            lastFineTimesAt = monotonicNow
+                        }
                     }
                 }
                 let cpuSampledAt = ContinuousClock.now
@@ -199,6 +240,8 @@ final class PerfRecorder {
                     sampledAt: cpuSampledAt,
                     gpuDevice: gpuDevice,
                     gpuApps: gpuApps,
+                    gpuAppsFine: gpuAppsFine,
+                    gpuAppsFineWindow: gpuAppsFineWindow,
                     thermal: PerfRecorder.thermalName,
                     lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
                     load: PerfRecorder.loadAverage,
@@ -207,6 +250,25 @@ final class PerfRecorder {
                 completion(reading)
             }
             return true
+        }
+
+        /// Share of `elapsed` each app other than Prism spent on the GPU, keeping shares above `floor`
+        /// and, when `limit` is set, only the largest few.
+        private static func shares(_ times: [String: UInt64], since previous: [String: UInt64], over elapsed: Double,
+                                   floor: Double, limit: Int?) -> [String: Double] {
+            guard elapsed > 0 else { return [:] }
+            var shares: [(String, Double)] = []
+            for (app, time) in times where app != "Prism" {
+                // Ignore decreasing counters when a GPU client restarts.
+                if let before = previous[app], time >= before {
+                    let share = Double(time - before) / 1e9 / elapsed
+                    if share > floor { shares.append((app, min((share * 1000).rounded() / 1000, 1))) }
+                }
+            }
+            if let limit, shares.count > limit {
+                shares = Array(shares.sorted { $0.1 > $1.1 }.prefix(limit))
+            }
+            return Dictionary(shares, uniquingKeysWith: max)
         }
 
         private func ensureAccelerators() {
@@ -280,18 +342,22 @@ final class PerfRecorder {
 
         private var url: URL?
         private var handle: FileHandle?
-        private var pendingHeader: [Data] = []
+        private var header = Data()
+        private var activated = false
+        private var fileBytes = 0
+        private var relocated: (@Sendable (URL) -> Void)?
         private var bytesWritten = 0
         private let limitReached = Atomic<Bool>(false)
         private static let maxBytes = 50_000_000
 
-        func start(url: URL, session: Session) {
+        func start(url: URL, session: Session, relocated: @escaping @Sendable (URL) -> Void) {
             limitReached.store(false, ordering: .relaxed)
             queue.async { [self] in
-                try? handle?.close()
-                handle = nil
+                closeFile()
                 self.url = url
-                pendingHeader = line(for: session).map { [$0] } ?? []
+                self.relocated = relocated
+                header = line(for: session) ?? Data()
+                activated = false
                 bytesWritten = 0
                 limitReached.store(false, ordering: .relaxed)
             }
@@ -300,29 +366,77 @@ final class PerfRecorder {
         func write<T: Encodable & Sendable>(_ value: T, activate: Bool) {
             guard !limitReached.load(ordering: .relaxed) else { return }
             queue.async { [self] in
-                guard !limitReached.load(ordering: .relaxed), let url, let data = line(for: value) else { return }
-                if handle == nil {
-                    if !activate {
-                        pendingHeader.append(data)
-                        return
-                    }
-                    try? FileManager.default.createDirectory(at: PerfRecorder.folder, withIntermediateDirectories: true)
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
-                    handle = try? FileHandle(forWritingTo: url)
-                    PerfRecorder.pruneOldLogs()
-                    for line in pendingHeader { appendLocked(line) }
-                    pendingHeader.removeAll(keepingCapacity: false)
+                guard !limitReached.load(ordering: .relaxed), url != nil, !header.isEmpty,
+                      let data = line(for: value) else { return }
+                if !activated && !activate {
+                    header.append(data)
+                    return
                 }
-                appendLocked(data)
+                activated = true
+                // A removed file can still accept writes. Check before and after
+                // appending so a concurrent cleanup can only trigger one retry.
+                for _ in 0..<2 {
+                    do {
+                        if !isCurrentFile() {
+                            closeFile()
+                            try openFile()
+                        }
+                        try appendLocked(data)
+                        if isCurrentFile() { return }
+                    } catch {
+                        closeFile()
+                        return // Retry on the next record if storage is unavailable.
+                    }
+                }
+                closeFile()
+            }
+        }
+
+        private func isCurrentFile() -> Bool {
+            guard let handle, let url else { return false }
+            var opened = stat()
+            var named = stat()
+            return fstat(handle.fileDescriptor, &opened) == 0 && opened.st_nlink > 0
+                && opened.st_size == fileBytes && lstat(url.path, &named) == 0
+                && opened.st_dev == named.st_dev && opened.st_ino == named.st_ino
+        }
+
+        private func closeFile() {
+            try? handle?.close()
+            handle = nil
+            fileBytes = 0
+        }
+
+        private func openFile() throws {
+            guard let url else { throw CocoaError(.fileNoSuchFile) }
+            let folder = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            // Never truncate a replacement, including a symlink or a rotated file.
+            var target = url
+            let flags = O_CREAT | O_EXCL | O_WRONLY | O_APPEND | O_CLOEXEC
+            var fd = Darwin.open(target.path, flags, 0o600)
+            if fd < 0 && errno == EEXIST {
+                target = folder.appendingPathComponent("perf-recovered-\(UUID().uuidString).jsonl")
+                fd = Darwin.open(target.path, flags, 0o600)
+            }
+            guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+            handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            let first = bytesWritten == 0
+            try appendLocked(header)
+            if target != url {
+                self.url = target
+                relocated?(target)
+            } else if first {
+                PerfRecorder.pruneOldLogs(in: folder)
             }
         }
 
         func end() {
             queue.async { [self] in
-                try? handle?.close()
-                handle = nil
+                closeFile()
                 url = nil
-                pendingHeader.removeAll(keepingCapacity: false)
+                header = Data()
+                relocated = nil
                 bytesWritten = 0
                 limitReached.store(false, ordering: .relaxed)
             }
@@ -334,12 +448,10 @@ final class PerfRecorder {
             return data
         }
 
-        private func appendLocked(_ data: Data) {
-            guard let handle, bytesWritten < Self.maxBytes else {
-                limitReached.store(true, ordering: .relaxed)
-                return
-            }
-            try? handle.write(contentsOf: data)
+        private func appendLocked(_ data: Data) throws {
+            guard let handle, bytesWritten < Self.maxBytes else { throw CocoaError(.fileWriteUnknown) }
+            try handle.write(contentsOf: data)
+            fileBytes += data.count
             bytesWritten += data.count
             if bytesWritten >= Self.maxBytes {
                 limitReached.store(true, ordering: .relaxed)
@@ -355,6 +467,7 @@ final class PerfRecorder {
     func begin(mode: LatencyMode, engine: LiveEngine, source: String) {
         end()
         samplingEpoch += 1
+        lastInterruptions = 0
         lastUnderruns = 0
         lastOverloads = 0
         lastGPUMonotonic = ContinuousClock.now
@@ -372,6 +485,7 @@ final class PerfRecorder {
         let stamp = formatter.string(from: Date())
         let url = Self.folder.appendingPathComponent("perf-\(stamp)-\(UUID().uuidString).jsonl")
         fileURL = url
+        logSession = url
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
         var model = [CChar](repeating: 0, count: max(size, 1))
@@ -383,7 +497,12 @@ final class PerfRecorder {
             mode: engine.separationModel.usesLatencyPresets ? mode.rawValue : engine.separationModel.rawValue,
             plan: plan.description, step: engine.stepSeconds, device: engine.outputDeviceName,
             rate: engine.sampleRate, source: source)
-        writer.start(url: url, session: session)
+        writer.start(url: url, session: session) { [weak self] replacement in
+            Task { @MainActor in
+                guard let self, self.logSession == url else { return }
+                self.fileURL = replacement
+            }
+        }
     }
 
     func end() {
@@ -425,7 +544,13 @@ final class PerfRecorder {
                 assemble: mean(\.assemble), resampleOut: mean(\.resampleOut), total: mean(\.total),
                 peakTotal: drained.map(\.total).max(), blockTimesMicros: blockTimesMicros, sampleCount: drained.count,
                 activeMemory: last.activeMemory, cacheMemory: last.cacheMemory, peakMemory: drained.map(\.peakMemory).max(),
-                afterRestart: drained.contains(where: \.afterRestart))
+                afterRestart: drained.contains(where: \.afterRestart),
+                idleBefore: drained.compactMap(\.idleBefore).max(),
+                discardedChunks: drained.contains { $0.discardedChunks != nil }
+                    ? drained.reduce(0) { $0 + ($1.discardedChunks ?? 0) } : nil,
+                recoveryPriming: drained.contains { $0.recoveryPriming != nil }
+                    ? drained.contains { $0.recoveryPriming == true } : nil,
+                targetSeconds: drained.last { $0.targetSeconds != nil }?.targetSeconds)
             nextID += 1
             chunks.append(chunk)
             writer.write(chunk, activate: true)
@@ -437,7 +562,9 @@ final class PerfRecorder {
                     graph: record.graph, gpu: record.gpu, native: record.native > 0 ? record.native : nil,
                     readback: record.readback, assemble: record.assemble, resampleOut: record.resampleOut,
                     total: record.total, activeMemory: record.activeMemory, cacheMemory: record.cacheMemory,
-                    peakMemory: record.peakMemory, afterRestart: record.afterRestart)
+                    peakMemory: record.peakMemory, afterRestart: record.afterRestart,
+                    idleBefore: record.idleBefore, discardedChunks: record.discardedChunks,
+                    recoveryPriming: record.recoveryPriming, targetSeconds: record.targetSeconds)
                 nextID += 1
                 chunks.append(chunk)
                 writer.write(chunk, activate: true)
@@ -445,6 +572,13 @@ final class PerfRecorder {
         }
         if chunks.count > 400 { chunks.removeFirst(chunks.count - 400) }
 
+        let interruptions = engine.interruptions
+        let interruptedSeconds = engine.interruptedSeconds
+        let replaySelected = engine.renderingReplay
+        if interruptions > lastInterruptions {
+            event("interruption", "Missing output during active input, total gaps \(interruptions)")
+        }
+        lastInterruptions = interruptions
         if stats.underruns > lastUnderruns {
             event("underrun", String(format: "headroom ran out; delay now %.1f s", stats.latency))
         }
@@ -492,8 +626,17 @@ final class PerfRecorder {
         let latency = stats.latency
         let underruns = stats.underruns
         let playing = stats.playing
+        #if PRISM_REPLAY_AUDIT
+        let audit = engine.auditSample
+        #endif
         let epoch = samplingEpoch
+        #if PRISM_REPLAY_AUDIT
+        // The first live inference runs before the mixer starts playing.
+        // Keep sampling through priming even when Performance is closed.
+        let includeApps = active || isObserved
+        #else
         let includeApps = (playing && !stats.held) || isObserved
+        #endif
 
         let accepted = sampler.sample(includeApps: includeApps) { [weak self] reading in
             Task { @MainActor [weak self] in
@@ -512,18 +655,32 @@ final class PerfRecorder {
                 self.lastCumulativeGPU = cumulativeGPU
                 self.lastCPU = reading.cpu
 
-                let sample = SystemSample(
+                #if PRISM_REPLAY_AUDIT
+                var sample: SystemSample
+                #else
+                let sample: SystemSample
+                #endif
+                sample = SystemSample(
                     time: now, gpuDevice: reading.gpuDevice, gpuPrism: gpuPrism,
                     thermal: reading.thermal, lowPower: reading.lowPower, load: reading.load,
                     cpu: cpuShare, callbackPeak: callback.peak, callbackPeakCPU: callback.peakCPU,
                     callbackBudget: callbackBudget, lateCallbacks: callback.late,
-                    overloads: callback.overloads, gpuApps: reading.gpuApps, latency: latency,
-                    underruns: underruns, mode: modeName, playing: playing)
+                    overloads: callback.overloads, gpuApps: reading.gpuApps, gpuAppsFine: reading.gpuAppsFine,
+                    gpuAppsFineWindow: reading.gpuAppsFineWindow, latency: latency,
+                    underruns: underruns, interruptions: interruptions,
+                    interruptedSeconds: interruptedSeconds, replaySelected: replaySelected, mode: modeName, playing: playing)
+                #if PRISM_REPLAY_AUDIT
+                sample.audit = audit
+                #endif
                 self.samples.append(sample)
                 if self.samples.count > 720 { self.samples.removeFirst(self.samples.count - 720) }
                 // Twice a second adds up over a day; while paused the samples say nothing new, so keep them in
                 // memory for the Performance window only.
-                if playing { self.writer.write(sample, activate: true) }
+                #if PRISM_REPLAY_AUDIT
+                if active { self.writer.write(sample, activate: true) }
+                #else
+                if playing || (active && interruptions > 0) { self.writer.write(sample, activate: true) }
+                #endif
                 self.refreshSnapshot()
             }
         }
@@ -536,7 +693,7 @@ final class PerfRecorder {
     }
 
     /// Keeps the newest 20 logs.
-    private nonisolated static func pruneOldLogs() {
+    private nonisolated static func pruneOldLogs(in folder: URL) {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         let modified = { (url: URL) in (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
         let logs = files.filter { $0.lastPathComponent.hasPrefix("perf-") }.sorted { modified($0) > modified($1) }

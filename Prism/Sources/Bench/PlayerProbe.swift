@@ -22,7 +22,8 @@ enum PlayerProbe {
                 let status = SecItemDelete(item as CFDictionary)
                 return status == errSecSuccess || status == errSecItemNotFound ? 0 : 1
             }
-            guard ["create", "reopen", "alternate", "verify", "switchBack", "transition"].contains(args[2]) else { return 2 }
+            guard ["early", "create", "reopen", "alternate", "verify", "switchBack", "transition"].contains(args[2]) else { return 2 }
+            let fullPass = args[2] == "create" || args[2] == "alternate"
             let source = args[3]
             guard [NowPlaying.music, NowPlaying.spotify].contains(source) else { return 2 }
             let player = NowPlaying()
@@ -70,6 +71,7 @@ enum PlayerProbe {
             player.onEvent = { event in
                 control.update(player, model: model, mode: .responsive)
                 switch event {
+                case .ended: engine.setHold(false)
                 case .paused: engine.setHold(true)
                 case .resumed: engine.setHold(false)
                 case .jumped: engine.flush()
@@ -80,15 +82,23 @@ enum PlayerProbe {
             let start = Date()
             var heard = false, played = false, hits = 0, last = ""
             var started = false, fellBack = false
+            var playingID: String?
+            var deadline = start.addingTimeInterval(35)
+            var ended: Date?
             let expectedID = starting.first { $0.model == model.rawValue }?.id
             var wrongVersion = false
             let gpu = resident.cumulativeGPUSeconds
-            while Date().timeIntervalSince(start) < 35 {
+            while Date() < deadline {
                 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
                 control.update(player, model: model, mode: .responsive)
                 let stats = engine.stats
                 heard = heard || stats.receivingAudio
                 played = played || stats.playing
+                if playingID == nil, player.isPlaying, control.hasTrack,
+                   let track = player.track, let duration = track.duration {
+                    playingID = track.id
+                    if fullPass { deadline = Date().addingTimeInterval(duration + 25) }
+                }
                 if player.isPlaying { started = true }
                 if player.isPlaying && hits > 0 && control.status == "Live" { fellBack = true }
                 if control.status == "Cached" && stats.playing {
@@ -97,7 +107,11 @@ enum PlayerProbe {
                 }
                 let state = "active=\(player.isPlaying) idLength=\(player.track?.id.count ?? 0) duration=\(player.track?.duration != nil) selected=\(control.hasTrack) status=\(control.status) input=\(stats.receivingAudio) output=\(stats.playing)"
                 if state != last { print(state); last = state }
-                if started && !player.isPlaying { break }
+                if started && (!player.isPlaying || (playingID != nil && player.track?.id != playingID)) {
+                    if ended == nil { ended = Date() }
+                    // Keep the worker alive to emit lookahead before examining the catalog.
+                }
+                if let ended, !fullPass || Date().timeIntervalSince(ended) >= 8 { break }
             }
             engine.stop()
             engine.waitForWorker()
@@ -117,8 +131,15 @@ enum PlayerProbe {
             }
             print("Entries", after.count, "cached ticks", hits, "GPU seconds", resident.cumulativeGPUSeconds - gpu)
             guard !wrongVersion else { print("Probe failed cache identity"); return 10 }
+            if args[2] == "early" {
+                guard playingID != nil, heard, played, ended != nil, resident.cumulativeGPUSeconds > gpu,
+                      starting.isEmpty, after.isEmpty else { return 16 }
+                print("Verified early pause left no entry")
+                return 0
+            }
             guard heard, played, let entry = after.first(where: { $0.model == model.rawValue }),
-                  entry.source == source else { return 4 }
+                  entry.source == source, entry.trackID == playingID, entry.isComplete,
+                  !fullPass || ended != nil else { return 4 }
             guard after.count == (adding || args[2] == "verify" || args[2] == "switchBack" ? 2 : 1),
                   entry.weights == (try ModelLocation.sha256(of: model == .roformer ? ModelLocation.sw : ModelLocation.hq3)),
                   entry.quality == (model == .roformer ? "Responsive" : "Inst HQ3"),
@@ -146,7 +167,7 @@ enum PlayerProbe {
     }
 
     // Exercise a model change without pausing the desktop player. Both models
-    // are already loaded. Time the actual output interruption across IO restarts.
+    // are already loaded. Keep one IOProc running and measure every signal gap.
     private static func transition(_ player: NowPlaying, source: String, processes: [AudioObjectID],
                                    from: SeparationModel, entries: [ReplayEntry]) throws -> Int32 {
         let control = ReplayControl.shared
@@ -166,39 +187,60 @@ enum PlayerProbe {
             return engine
         }
         let first = try make(from), second = try make(to)
-        second.transitionFrom = from.rawValue
-        var previousEnd: UInt64 = 0
-        for (engine, model) in [(first, from), (second, to)] {
-            guard let entry = entries.first(where: { $0.model == model.rawValue }) else { return 13 }
-            tap.resetProbeOutput()
-            control.update(player, model: model, mode: .responsive)
+        guard let original = entries.first(where: { $0.model == from.rawValue }),
+              let destination = entries.first(where: { $0.model == to.rawValue }) else { return 13 }
+
+        func select(_ model: SeparationModel) {
             player.onEvent = { _ in control.update(player, model: model, mode: .responsive) }
-            try engine.start()
-            if engine === first { print("READY", tap.sampleRate) }
+            control.update(player, model: model, mode: .responsive)
+        }
+        func verify(_ engine: LiveEngine, _ model: SeparationModel, _ entry: ReplayEntry) -> Bool {
             let began = Date()
-            var hits = 0, wrong = false
+            var hits = 0
             while Date().timeIntervalSince(began) < 14 {
                 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
                 control.update(player, model: model, mode: .responsive)
                 if control.status == "Cached", engine.stats.playing {
+                    guard control.currentID == entry.id else { return false }
                     hits += 1
-                    if control.currentID != entry.id { wrong = true }
+                    if hits == 40 { return true }
                 }
-                if engine === first && hits >= 40 { break }
                 if hits > 0 && !player.isPlaying { break }
             }
-            engine.stop()
-            engine.waitForWorker()
-            let output = tap.probeOutput
-            let timing = engine.drainCallbackReport()
-            print("SyncDiag audible", model.rawValue, "hits", hits, "peak", output.peak,
-                  "underruns", engine.stats.underruns, "late", timing.late, "overloads", timing.overloads)
-            guard !wrong, hits >= 40, output.peak > 0.0001, output.peak < 1, !output.invalid,
-                  engine.cumulativeGPUSeconds == 0, engine.stats.underruns == 0 else { return 14 }
-            if previousEnd > 0 {
-                print("SyncDiag output gap ms", Double(output.first - previousEnd) / 1e6)
+            return false
+        }
+
+        select(from)
+        try first.start()
+        print("READY", tap.sampleRate)
+        func runSwitch() -> UInt64? {
+            var active = first
+            defer {
+                active.stop()
+                first.waitForWorker()
+                second.waitForWorker()
+                player.onEvent = nil
             }
-            previousEnd = output.last
+            guard verify(first, from, original) else { return nil }
+            let switched = DispatchTime.now().uptimeNanoseconds
+            guard first.switchReplay(to: second, publish: { select(to) }) else { return nil }
+            active = second
+            guard verify(second, to, destination) else { return nil }
+            return switched
+        }
+
+        guard let switched = runSwitch() else { return 14 }
+        guard second.handoffComplete else { return 15 }
+        print("SyncDiag crossfade live handoff complete")
+        let output = tap.probeOutput
+        print("SyncDiag output gap ms", Double(output.largestGap) / 1e6, "peak", output.peak)
+        guard output.first > 0, output.first < switched, output.last > switched + 1_000_000_000,
+              output.peak > 0.0001, output.peak < 1, !output.invalid else { return 14 }
+        for (engine, model) in [(first, from), (second, to)] {
+            let timing = engine.drainCallbackReport()
+            print("SyncDiag audible", model.rawValue, "hits", 40,
+                  "underruns", engine.stats.underruns, "late", timing.late, "overloads", timing.overloads)
+            guard engine.cumulativeGPUSeconds == 0, engine.stats.underruns == 0 else { return 14 }
         }
         return 0
     }

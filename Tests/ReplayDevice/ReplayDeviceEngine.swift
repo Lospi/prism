@@ -144,6 +144,7 @@ nonisolated final class ReplayDeviceEngine: @unchecked Sendable {
     private let meterBits: UnsafeMutablePointer<Atomic<UInt32>>
     private let meteringEnabled = Atomic<Bool>(true)
     private let hold = Atomic<Bool>(false)
+    private let verifyResume = Atomic(false)
     private let flushRequests = Atomic<Int>(0)
     private let discardTarget = Atomic<Int>(-1)
     private let running = Atomic<Bool>(true)
@@ -258,7 +259,10 @@ nonisolated final class ReplayDeviceEngine: @unchecked Sendable {
 
     func setHold(_ value: Bool) {
         let wasHeld = hold.exchange(value, ordering: .acquiringAndReleasing)
-        if wasHeld && !value { wake.signal() }
+        if wasHeld && !value {
+            verifyResume.store(true, ordering: .releasing)
+            wake.signal()
+        }
     }
 
     func flush() {
@@ -376,6 +380,9 @@ nonisolated final class ReplayDeviceEngine: @unchecked Sendable {
                 if let left = converted.first, !left.isEmpty {
                     let t0 = clock.now
                     let wasCached = pipeline.isCached
+                    if verifyResume.exchange(false, ordering: .acquiringAndReleasing) {
+                        pipeline.requirePositionCheck()
+                    }
                     let route = pipeline.accept(converted)
                     if wasCached && !pipeline.isCached { replayRecovering.store(true, ordering: .releasing) }
                     let acceptMs = (clock.now - t0).seconds * 1000
@@ -409,6 +416,8 @@ nonisolated final class ReplayDeviceEngine: @unchecked Sendable {
                         cachedBlocks += 1
                         cachedModelFrames += block[0].count
                     case .live(let samples):
+                        // SyntheticFeed pads the rest of the final device callback.
+                        if feedSource.finished && cachedModelFrames >= pipeline.intent.frames { continue }
                         if lastRouteKind != "live" {
                             lastRouteKind = "live"
                             routeTransitions.append("live@cached=\(cachedBlocks),n=\(samples[0].count),total=\(cachedModelFrames)")

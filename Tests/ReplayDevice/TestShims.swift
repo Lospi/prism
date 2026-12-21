@@ -1,6 +1,6 @@
 import Foundation
 
-/// Minimal standalone shims for the two UI/upgrade types referenced by `ReplayPipeline.swift`
+/// Minimal standalone shims for the UI types referenced by `ReplayPipeline.swift`
 /// so the production `ReplayPipeline` compiles unmodified without MLX, StemSeparation, or AppKit.
 
 nonisolated struct ReplayIntent: Sendable, Equatable {
@@ -12,10 +12,11 @@ nonisolated struct ReplayIntent: Sendable, Equatable {
     var model: String
     var quality: String
     var continuous: Bool
-    var batteryUpgrades: Bool
-    var idleMinutes: Int
     var limit: Int64
     var action: Action = .normal
+    var pass: ReplayPass? = nil
+    var allowsOverlap = false
+    var musicEQKey: String? = "off"
     enum Action { case normal, bypass, rebuild }
 }
 
@@ -24,15 +25,7 @@ nonisolated struct ReplayIntent: Sendable, Equatable {
 final class ReplayControl {
     static let shared = ReplayControl()
     private init() {}
-    func report(_ value: String, for intent: ReplayIntent, id: UUID?, hit: Bool? = nil, saved: Double = 0) {}
-}
-
-/// Upgrades run MLX `ChunkSeparator` in the app build and are intentionally disabled in the
-/// standalone device harness.
-nonisolated final class ReplayUpgrade: @unchecked Sendable {
-    static func permitted(_ intent: ReplayIntent) -> Bool { false }
-    init(intent: ReplayIntent, writer: ReplayCapture) {}
-    func submit(_ dry: [[Float]]) {}
-    func cancel() {}
-    func finish(_ report: @escaping @Sendable (Bool) -> Void) { report(false) }
+    func refresh() {}
+    func report(_ value: String, for intent: ReplayIntent, id: UUID?, hit: Bool? = nil, saved: Double = 0, reason: String? = nil) {}
+    func recordSync(for intent: ReplayIntent, retry: Bool, failure: Bool, fallback: Bool) {}
 }

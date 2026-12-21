@@ -47,19 +47,26 @@ enum ReplayBench {
             guard frames > ReplayIndex.rate else { throw ReplayError.incomplete }
             var intent = ReplayIntent(source: "local-test", trackID: "fixture", title: "Fixture", artist: "",
                                       frames: frames, model: model.rawValue, quality: hq ? "Inst HQ3" : "Responsive",
-                                      continuous: false, batteryUpgrades: false, idleMinutes: 15, limit: 2_000_000_000)
+                                      continuous: false, limit: 2_000_000_000)
             if arguments.contains("--overhead") {
                 try measureCapture(dry, intent: intent, store: store, weights: digest,
                                    model: separator, plan: plan)
                 return 0
             }
-            let service = arguments.contains("--service-fixture")
+            let blockedSkip = arguments.contains("--blocked-skip")
+            let service = blockedSkip || arguments.contains("--service-fixture") || arguments.contains("--paced")
             let listening: (@Sendable () -> Bool)?
             if service {
                 intent.source = hq ? "com.spotify.client" : "com.apple.Music"
+                intent.musicEQKey = hq ? nil : "off"
                 intent.trackID = hq ? "spotify:track:0123456789abcdefghijkl" : "1234567890ABCDEF"
                 guard ReplayControl.validTrack(source: intent.source, id: intent.trackID) else { throw ReplayError.invalid }
-                intent.frames += ReplayIndex.rate * 30
+                let pass = ReplayPass(frames: frames, now: 0)
+                intent.pass = pass
+                pass.observe(position: 0, now: 0)
+                for i in 1...max(1, frames / ReplayIndex.rate) {
+                    pass.observe(position: Double(i), now: Double(i))
+                }
                 listening = { true }
             } else { listening = nil }
             let first = try ReplayPipeline(intent: intent, store: store, weights: digest,
@@ -93,17 +100,16 @@ enum ReplayBench {
                 }
             }
             let ok = Atomic(false)
-            if service { first.finishListening { ok.store($0, ordering: .releasing) } }
+            if service {
+                intent.pass?.end(now: Double(frames) / Double(ReplayIndex.rate))
+                first.finishListening { ok.store($0, ordering: .releasing) }
+                intent.pass = nil
+            }
             else { first.finish(verifiedEnd: true) { ok.store($0, ordering: .releasing) } }
             store.queue.sync {}
             guard ok.load(ordering: .acquiring) else { throw ReplayError.incomplete }
             print("First pass including storage", ContinuousClock.now - captureStart)
             let bytes = try store.queue.sync { try store.open().1.entries.first?.bytes ?? 0 }
-            let upgrading = arguments.contains("--upgrade") && !hq
-            if upgrading {
-                intent.quality = "Studio"
-                intent.batteryUpgrades = true
-            }
             let clock = ContinuousClock()
             let started = clock.now
             let initialBytes = footprint()
@@ -112,6 +118,7 @@ enum ReplayBench {
                                             channels: channels, verifiedStart: !service, listening: listening)
             var read = 0
             let gpu = separator.cumulativeGPUSeconds
+            var expectedLeft = [Float]()
             var replayHashes = Array(repeating: SHA256(), count: channels)
             for start in stride(from: 0, to: frames, by: 4_410) {
                 let end = min(frames, start + 4_410)
@@ -120,6 +127,7 @@ enum ReplayBench {
                 case .live: print("Fallback at frame", start); throw ReplayError.ambiguous
                 case .cached(let block):
                     if read == 0 { print("Startup input", end, "frames, offline processing", clock.now - started) }
+                    if blockedSkip { expectedLeft += block[0] }
                     let next = read + block[0].count
                     guard block[channels].elementsEqual(dry[0][read..<next]),
                           block[channels + 1].elementsEqual(dry[1][read..<next]) else { throw ReplayError.invalid }
@@ -137,31 +145,21 @@ enum ReplayBench {
             print("All stems bit-identical after gain tracking:", identical)
             guard identical else { throw ReplayError.invalid }
             if service {
-                if upgrading {
-                    defer { withExtendedLifetime(replay) {} }
-                    let deadline = clock.now + .seconds(45)
-                    while true {
-                        let ready = try store.queue.sync {
-                            let catalog = try store.open().1
-                            guard catalog.entries.count == 1,
-                                  let target = catalog.entries.first, target.frames == frames else { return false }
-                            return target.quality == "Studio"
-                        }
-                        if ready { break }
-                        guard clock.now < deadline else { throw ReplayError.incomplete }
-                        Thread.sleep(forTimeInterval: 0.1)
-                    }
-                    print("Verified service Studio upgrade")
+                print("Verified complete service capture", intent.source)
+                if blockedSkip {
+                    try verifyBlockedSkip(dry, expectedLeft: expectedLeft, intent: intent, store: store,
+                                          separator: separator, model: model)
                 }
-                print("Verified partial service interval", intent.source)
-                return 0
+                if !arguments.contains("--paced") { return 0 }
             }
-            if !upgrading && !arguments.contains("--file") {
+            if !service && !arguments.contains("--file") {
                 for position in [frames / 2, 0] {
                     let end = position + 22_050
                     let excerpt = dry.map { Array($0[position..<end]) }
-                    guard case .cached(let block) = replay.accept(excerpt),
-                          Array(block.suffix(2)) == excerpt, !replay.isCapturing
+                    let seek = try ReplayPipeline(intent: intent, store: store, weights: digest,
+                                                  channels: channels, verifiedStart: false)
+                    guard case .cached(let block) = seek.accept(excerpt, sourceFrame: position),
+                          Array(block.suffix(2)) == excerpt, !seek.isCapturing
                     else { throw ReplayError.ambiguous }
                 }
                 print("Seek and repeat reacquired without capture")
@@ -191,19 +189,6 @@ enum ReplayBench {
                 else { throw ReplayError.invalid }
                 print("Verified mismatch fallback, bypass, interrupted rebuild and source isolation")
             }
-            if upgrading {
-                guard replay.wantsUpgrade else { print("Upgrade deferred"); return 2 }
-                let completed = DispatchSemaphore(value: 0)
-                replay.finish(verifiedEnd: true) { success in
-                    ok.store(success, ordering: .releasing)
-                    completed.signal()
-                }
-                guard completed.wait(timeout: .now() + 180) == .success, ok.load(ordering: .acquiring)
-                else { throw ReplayError.incomplete }
-                let upgraded = try store.queue.sync { try store.open().1.entries }
-                guard upgraded.count == 1, upgraded[0].quality == "Studio" else { throw ReplayError.invalid }
-                print("Verified atomic Studio upgrade")
-            }
             if arguments.contains("--paced") {
                 intent.continuous = arguments.contains("--continuous")
                 let blind = arguments.contains("--blind")
@@ -211,7 +196,7 @@ enum ReplayBench {
                 let excerpt = blind ? dry.map { Array($0.dropFirst(44_137)) } : dry
                 let lookup = clock.now
                 let fixture = try ReplayPipeline(intent: intent, store: store, weights: digest,
-                                                 channels: channels, verifiedStart: !blind)
+                                                 channels: channels, verifiedStart: false, listening: listening)
                 print("Paced candidate open", clock.now - lookup)
                 try paced(excerpt, pipeline: fixture, backend: .streaming(separator, plan, model: model),
                           pressure: arguments.contains("--evict"))
@@ -295,6 +280,73 @@ enum ReplayBench {
         return result == KERN_SUCCESS ? info.phys_footprint : nil
     }
 
+    /// Keep the preceding song's model call in flight across an explicit jump.
+    /// The isolated catalog and mixer are real. Only the tap and stale inference are simulated.
+    private static func verifyBlockedSkip(_ dry: [[Float]], expectedLeft: [Float], intent: ReplayIntent,
+                                          store: ReplayStore, separator: ReplayResidentModel,
+                                          model: SeparationModel) throws {
+        let tap = ReplayTestTap()
+        let blocked = BlockedInference(separator)
+        let resident = ReplayResidentModel(blocked, model: model)
+        let plan = model == .roformer ? LatencyMode.studio.plan : SeparationModel.hq3Plan
+        let engine = LiveEngine(tap: tap, backend: .streaming(resident, plan, model: model),
+                                replaySource: intent.source)
+        engine.fixtureStore = store
+        for slot in 0..<engine.slotCount { engine.setTargetGain(slot == 0 ? 1 : 0, forSlot: slot) }
+        try engine.start()
+        defer {
+            blocked.resume.signal()
+            engine.stop()
+            engine.waitForWorker()
+            ReplayControl.intent.withLock { $0 = nil }
+        }
+
+        let old = [Float](repeating: 0.125, count: 882)
+        for _ in 0..<(plan.latency / 441 + 5) { _ = tap.render(old) }
+        guard blocked.started.wait(timeout: .now() + 3) == .success else {
+            print("Previous inference did not start")
+            throw ReplayError.incomplete
+        }
+        ReplayControl.intent.withLock { $0 = intent }
+        engine.flush()
+        var offset: Int?
+        var checked = 0
+        let start = ContinuousClock.now
+        for frame in stride(from: 0, to: min(dry[0].count - 440, 88_200), by: 441) {
+            let deadline = start + .milliseconds(frame / 441 * 10)
+            let remaining = (deadline - ContinuousClock.now).seconds
+            if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
+            var input = [Float]()
+            for i in frame..<(frame + 441) { input += [dry[0][i], dry[1][i]] }
+            let output = tap.render(input)
+            if offset == nil && output.contains(where: { $0 != 0 }) {
+                guard engine.renderingReplay, !blocked.finished.load(ordering: .acquiring) else {
+                    throw ReplayError.invalid
+                }
+                offset = frame
+                print("Cached output while previous inference blocked at", frame / 441 * 10, "ms")
+            }
+            if frame == 33_075 {
+                guard offset != nil else {
+                    print("No verified output within 750 ms of skip")
+                    throw ReplayError.incomplete
+                }
+                blocked.resume.signal()
+            }
+            if let offset, frame - offset >= 882 {
+                for i in 0..<441 where output[i * 2] != expectedLeft[frame - offset + i] {
+                    print("Wrong cached stem sample at", frame + i)
+                    throw ReplayError.invalid
+                }
+                checked += 441
+            }
+        }
+        guard checked >= 44_100, blocked.finished.load(ordering: .acquiring),
+              blocked.calls.load(ordering: .acquiring) == 1, engine.renderingReplay,
+              engine.stats.underruns == 0 else { throw ReplayError.invalid }
+        print("PASS blocked skip,", checked, "exact solo frames across stale completion")
+    }
+
     private static func paced(_ dry: [[Float]], pipeline: ReplayPipeline, backend: LiveEngine.Backend,
                               pressure: Bool) throws {
         let tap = ReplayTestTap()
@@ -354,6 +406,33 @@ enum ReplayBench {
         guard offset != nil, errors == 0, before == engine.cumulativeGPUSeconds,
               engine.stats.underruns == 0 else { throw ReplayError.invalid }
     }
+}
+
+private nonisolated final class BlockedInference: StreamingChunkModel {
+    let started = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+    let calls = Atomic(0)
+    let finished = Atomic(false)
+    let stemNames: [String]
+    let lastTiming: ChunkSeparator.Timing
+    let cumulativeGPUSeconds = 0.0
+    let failures = 0
+
+    init(_ model: ReplayResidentModel) {
+        stemNames = model.stemNames
+        lastTiming = model.lastTiming
+    }
+
+    func separate(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int,
+                  output: Range<Int>?) -> [Float] {
+        if calls.add(1, ordering: .relaxed).newValue == 1 {
+            started.signal()
+            _ = resume.wait(timeout: .now() + 5)
+            finished.store(true, ordering: .releasing)
+        }
+        return [Float](repeating: 0.75, count: (output?.count ?? count) * stemNames.count * 2)
+    }
+    func releaseCache() {}
 }
 
 private nonisolated final class ReplayTestTap: EngineTap {

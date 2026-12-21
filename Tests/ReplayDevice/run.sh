@@ -15,8 +15,9 @@ replay=$repo/Prism/Sources/Replay
 audio=$repo/Prism/Sources/Audio
 engine=$repo/Prism/Sources/Engine
 out=${TMPDIR:-/tmp}/replay-device
-modcache=${TMPDIR:-/tmp}/replay-device-modcache
-mkdir -p "$out" "$modcache"
+modcache=$(mktemp -d)
+trap 'rm -rf "$modcache"' EXIT
+mkdir -p "$out"
 
 swiftc -O -swift-version 6 \
   -default-isolation MainActor \
@@ -33,6 +34,7 @@ swiftc -O -swift-version 6 \
   "$replay/ReplayMatcher.swift" \
   "$replay/ReplayVault.swift" \
   "$replay/ReplayReader.swift" \
+  "$replay/ReplayPass.swift" \
   "$replay/ReplayPipeline.swift" \
   "$here/Fixture.swift" "$here/TestShims.swift" \
   "$here/PhysicalOutputDevice.swift" \
