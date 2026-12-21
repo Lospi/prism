@@ -178,6 +178,11 @@ public struct StreamingPlan: Sendable, Hashable, CustomStringConvertible {
 
     public var latency: Int { step + crossfade + lookahead }
 
+    /// Catch-up limit that leaves two seconds of past context when possible.
+    public var maximumStep: Int {
+        max(step, context - lookahead - crossfade - Int(2 * StreamingSeparator.sampleRate))
+    }
+
     public var description: String {
         let s = { (n: Int) in String(format: "%.2f", Double(n) / StreamingSeparator.sampleRate) }
         return "context \(s(context)) step \(s(step)) lookahead \(s(lookahead)) xfade \(s(crossfade))"
@@ -253,10 +258,34 @@ public final class StreamingSeparator: @unchecked Sendable {
         tail = []
     }
 
+    /// Finish exactly the unplayed live input before switching to a different
+    /// renderer. Context may include its first samples, but never emit them.
+    public func drainPending(nextLeft: [Float], nextRight: [Float]) -> [[Float]] {
+        var remaining = pending
+        var result = [[Float]](repeating: [], count: outputChannels)
+        var offset = 0
+        while remaining > 0 {
+            let needed = max(0, max(remaining, effectiveStep) + plan.lookahead + plan.crossfade - pending)
+            if needed > 0 {
+                let n = min(needed, min(nextLeft.count, nextRight.count) - offset)
+                let zeros = [Float](repeating: 0, count: needed - n)
+                append(left: Array(nextLeft[offset..<(offset + n)]) + zeros,
+                       right: Array(nextRight[offset..<(offset + n)]) + zeros)
+                offset += n
+            }
+            let block = process()
+            let count = min(remaining, block[0].count)
+            for channel in result.indices { result[channel] += block[channel].prefix(count) }
+            remaining -= count
+        }
+        reset()
+        return result
+    }
+
     /// Longest stretch one chunk may emit when catching up: whatever leaves the model two seconds
     /// of past context.
-    private var maximumStep: Int {
-        max(plan.step, plan.context - plan.lookahead - plan.crossfade - Int(2 * Self.sampleRate))
+    public var maximumStep: Int {
+        plan.maximumStep
     }
 
     /// Runs the model once and returns the next stretch of every output channel: `plan.step`
