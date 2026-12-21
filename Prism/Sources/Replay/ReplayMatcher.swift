@@ -106,6 +106,43 @@ nonisolated struct ReplayMatcher: Sendable {
         self.configuration = configuration
     }
 
+    #if PRISM_REPLAY_AUDIT
+    /// Live minus reference, after removing common gain. Store only the
+    /// strongest bands, never the original level or the spectrum.
+    nonisolated struct BandDifference: Sendable, Equatable, CustomStringConvertible {
+        let lowerHz, upperHz: Int
+        let deltaDB: Float
+        var description: String {
+            String(format: "%d-%dHz %+.2fdB", lowerHz, upperHz, deltaDB)
+        }
+    }
+
+    /// Owned by one synchronous invocation. A retry replaces the measurements
+    /// with its own best peak even when the caller gets the original rejection.
+    nonisolated final class Diagnostics {
+        fileprivate(set) var frame: Int?
+        fileprivate(set) var confidence: Float?
+        fileprivate(set) var rawConfidence: Float?
+        fileprivate(set) var attempted: Double?
+        fileprivate(set) var applied: Double?
+        fileprivate(set) var spectralDeviation: Float?
+        fileprivate(set) var bands: [BandDifference] = []
+
+        fileprivate func reset() {
+            frame = nil
+            confidence = nil
+            rawConfidence = nil
+            attempted = nil
+            applied = nil
+            spectralDeviation = nil
+            bands = []
+        }
+    }
+    #else
+    // No storage or diagnostic work in production.
+    nonisolated enum Diagnostics {}
+    #endif
+
     /// Why a query was not accepted. `frame` is the best lag found, for diagnostics only. It must not be used.
     nonisolated enum Rejection: Error, Sendable, Equatable {
         /// Too short, longer than the reference, non-finite, or mostly silent.
@@ -116,7 +153,11 @@ nonisolated struct ReplayMatcher: Sendable {
         /// A second lag correlates almost as well, as in a repeated section or a sustained tone.
         case ambiguous(frame: Int, rival: Int, confidence: Float, rivalConfidence: Float)
         /// The waveform lines up but a band differs: another master, EQ, added sound, or a crossfade.
+        #if PRISM_REPLAY_AUDIT
+        case spectralMismatch(frame: Int, deviation: Float, bands: [BandDifference] = [])
+        #else
         case spectralMismatch(frame: Int, deviation: Float)
+        #endif
         /// The waveform lines up but the level jumps between hops: dynamic processing or a transient sound.
         case levelMismatch(frame: Int, deviation: Float)
     }
@@ -136,21 +177,50 @@ nonisolated struct ReplayMatcher: Sendable {
     }
 
     /// `match` with the reason for a rejection, for diagnostics and metrics.
-    func explain(_ query: [Float], near: Int? = nil) -> Result<Match, Rejection> {
-        guard let prepared = Query(query, reference: reference, configuration: configuration) else { return .failure(.unusableQuery) }
+    func explain(_ query: [Float], near: Int? = nil,
+                 diagnostics: Diagnostics? = nil) -> Result<Match, Rejection> {
+        guard let prepared = Query(query, reference: reference, configuration: configuration, diagnostics: diagnostics) else { return .failure(.unusableQuery) }
         let rate = reference.sampleRate
         if let near, prepared.samples >= Int(configuration.minHintedQuery * rate) {
             let windowed = searchWindow(prepared, around: near, radius: Int(configuration.hintRadius * rate))
             if case .success = windowed { return windowed }
         }
         guard prepared.samples >= Int(configuration.minGlobalQuery * rate) else { return .failure(.unusableQuery) }
-        let result = searchGlobally(prepared)
+        return acquire(prepared, playhead: nil)
+    }
+
+    /// A player clock is untrusted. Add its neighborhood to the global
+    /// candidates, never accept a local winner without testing distant rivals.
+    func acquire(_ samples: [Float], playhead: Int,
+                 diagnostics: Diagnostics? = nil) -> Result<Match, Rejection> {
+        guard let query = Query(samples, reference: reference, configuration: configuration, diagnostics: diagnostics),
+              query.samples >= Int(configuration.minGlobalQuery * reference.sampleRate)
+        else { return .failure(.unusableQuery) }
+        return acquire(query, playhead: playhead)
+    }
+
+    private func acquire(_ prepared: Query, playhead: Int?) -> Result<Match, Rejection> {
+        let result = searchGlobally(prepared, playhead: playhead)
         // At acquisition there is no trusted position. A fractional correction
         // must win a second whole-track search, including all rival checks.
-        guard case .failure(.lowConfidence(let lag, _)) = result,
-              let aligned = prepared.phaseAligned(reference, lag: lag),
-              case .success(let match) = searchGlobally(aligned),
+        let lag: Int
+        switch result {
+        case .failure(.lowConfidence(let frame, _)): lag = frame
+        case .failure(.ambiguous(let frame, _, let winner, let rival)):
+            // A fractional phase shift can depress an otherwise distinct peak.
+            // Never resolve a tie using the clock. Require a new global win.
+            guard let playhead, playhead >= 0, playhead <= reference.frameCount,
+                  abs(frame - playhead) <= Int(configuration.hintRadius * reference.sampleRate),
+                  winner - rival >= configuration.minMargin else { return result }
+            lag = frame
+        default: return result
+        }
+        guard let aligned = prepared.phaseAligned(reference, lag: lag),
+              case .success(let match) = searchGlobally(aligned, playhead: playhead),
               match.frame == lag, match.confidence >= 0.99 else { return result }
+        #if PRISM_REPLAY_AUDIT
+        prepared.diagnostics?.applied = prepared.diagnostics?.attempted
+        #endif
         return .success(match)
     }
 
@@ -160,26 +230,78 @@ nonisolated struct ReplayMatcher: Sendable {
         try? explainVerification(query, at: frame).get()
     }
 
-    /// The same bounded search as `verify`, including the reason for a rejection.
-    func explainVerification(_ query: [Float], at frame: Int) -> Result<Match, Rejection> {
-        guard let prepared = Query(query, reference: reference, configuration: configuration),
+    /// Per-reader history, never a source of position or identity. Only an
+    /// adjacent window or a prefix of this same proof may reuse its phase.
+    nonisolated struct PhaseHistory {
+        fileprivate var span: Range<Int> = 0..<0
+        fileprivate var estimate: Double?
+        #if PRISM_REPLAY_AUDIT
+        fileprivate(set) var attempted: Double?
+        fileprivate(set) var rawConfidence: Float?
+        #endif
+    }
+
+    func explainVerification(_ query: [Float], at frame: Int, diagnostics: Diagnostics? = nil) -> Result<Match, Rejection> {
+        var history = PhaseHistory()
+        return explainVerification(query, at: frame, history: &history, diagnostics: diagnostics)
+    }
+
+    func explainVerification(_ query: [Float], at frame: Int, history: inout PhaseHistory,
+                             diagnostics: Diagnostics? = nil) -> Result<Match, Rejection> {
+        let adjacent = frame == history.span.upperBound
+        let prefix = frame == history.span.lowerBound && query.count <= history.span.count
+        let prior = adjacent || prefix ? history.estimate : nil
+        history = PhaseHistory()
+        guard let prepared = Query(query, reference: reference, configuration: configuration, diagnostics: diagnostics),
               prepared.samples >= Int(configuration.minHintedQuery * reference.sampleRate) else { return .failure(.unusableQuery) }
         let radius = Int(configuration.verifyRadius * reference.sampleRate)
         let result = searchWindow(prepared, around: frame, radius: radius)
-        // Different amounts of device-rate padding put identical audio on different sample grids.
-        // At half a model frame the winning integer lag can alternate between adjacent windows.
-        // Retry only close calls, never an identity rejection or an exact one-frame seek.
+        #if PRISM_REPLAY_AUDIT
         switch result {
+        case .success(let match): history.rawConfidence = match.confidence
+        case .failure(.lowConfidence(_, let score)), .failure(.ambiguous(_, _, let score, _)):
+            history.rawConfidence = score
+        default: break
+        }
+        #endif
+        // Only close calls can use phase correction. An identity rejection
+        // or an exact one-frame seek always stands.
+        switch result {
+        case .success(let match) where match.frame == frame:
+            history.span = frame..<(frame + query.count)
+            if let delay = prepared.phaseDelay(reference, lag: frame) {
+                history.estimate = Self.smoothed(delay, prior: prior)
+            }
+            return result
         case .success(let match):
             guard abs(match.frame - frame) == 1, match.confidence < 0.99 else { return result }
         case .failure(.lowConfidence(let lag, _)), .failure(.ambiguous(let lag, _, _, _)):
             guard abs(lag - frame) <= 1 else { return result }
         default: return result
         }
-        guard let aligned = prepared.phaseAligned(reference, lag: frame),
-              case .success(let match) = searchWindow(aligned, around: frame, radius: radius),
-              match.frame == frame, match.confidence >= 0.99 else { return result }
-        return .success(match)
+        guard let delay = prepared.phaseDelay(reference, lag: frame) else { return result }
+        // A short window can give a noisy estimate, particularly near half
+        // a frame. Test the prior independently with every original gate.
+        for candidate in [prior, delay].compactMap({ $0 }) {
+            #if PRISM_REPLAY_AUDIT
+            history.attempted = candidate
+            #endif
+            guard let aligned = prepared.phaseAligned(reference, delay: candidate),
+                  case .success(let match) = searchWindow(aligned, around: frame, radius: radius),
+                  match.frame == frame, match.confidence >= 0.99 else { continue }
+            history.span = frame..<(frame + query.count)
+            #if PRISM_REPLAY_AUDIT
+            diagnostics?.applied = candidate
+            #endif
+            history.estimate = candidate
+            return .success(match)
+        }
+        return result
+    }
+
+    private static func smoothed(_ delay: Double, prior: Double?) -> Double {
+        guard let prior, abs(prior - delay) < 0.1 else { return delay }
+        return prior + (delay - prior) * 0.2
     }
 
     /// Correlation, deviations and gain of `query` placed at `frame`, with no acceptance decision.
@@ -200,12 +322,18 @@ nonisolated struct ReplayMatcher: Sendable {
         return decide(query.scan(reference, lags: lags, keep: 3, words: Query.scanWords), query: query)
     }
 
-    private func searchGlobally(_ query: Query) -> Result<Match, Rejection> {
+    private func searchGlobally(_ query: Query, playhead: Int?) -> Result<Match, Rejection> {
         let hop = reference.hop
         var peaks: [Peak] = []
         for offset in query.candidates(in: reference, configuration: configuration) {
             if let lags = clampedLags((offset - 2) * hop, (offset + 2) * hop, query: query) {
                 peaks += query.scan(reference, lags: lags, keep: 2, words: Query.candidateScanWords)
+            }
+        }
+        if let center = playhead, center >= 0, center <= reference.frameCount {
+            let radius = Int(configuration.hintRadius * reference.sampleRate)
+            if let lags = clampedLags(center - radius, center + radius, query: query) {
+                peaks += query.scan(reference, lags: lags, keep: 3, words: Query.scanWords)
             }
         }
         return decide(peaks, query: query)
@@ -225,6 +353,19 @@ nonisolated struct ReplayMatcher: Sendable {
             scored.append(Peak(lag: peak.lag, score: query.correlation(reference, lag: peak.lag)))
         }
         scored.sort { $0.score > $1.score }
+        #if PRISM_REPLAY_AUDIT
+        // Measure even if a confidence or margin gate short-circuits identity.
+        // Reuse that measurement below when the gate passes.
+        var measured: Query.BandSummary?
+        if let audit = query.diagnostics {
+            audit.frame = scored.first?.lag
+            audit.confidence = scored.first?.score
+            if audit.attempted == nil { audit.rawConfidence = audit.confidence }
+            measured = scored.first.flatMap { query.spectralDeviation(reference, lag: $0.lag) }
+            audit.spectralDeviation = measured?.worst
+            audit.bands = measured?.bands ?? []
+        }
+        #endif
         guard let best = scored.first else { return .failure(.noCandidate) }
         guard best.score >= configuration.minConfidence else {
             return .failure(.lowConfidence(frame: best.lag, confidence: best.score))
@@ -232,9 +373,19 @@ nonisolated struct ReplayMatcher: Sendable {
         if scored.count > 1, 1 - scored[1].score < configuration.marginRatio * (1 - best.score) + configuration.minMargin {
             return .failure(.ambiguous(frame: best.lag, rival: scored[1].lag, confidence: best.score, rivalConfidence: scored[1].score))
         }
-        guard let deviation = query.spectralDeviation(reference, lag: best.lag) else { return .failure(.unusableQuery) }
+        #if PRISM_REPLAY_AUDIT
+        let summary = query.diagnostics == nil ? query.spectralDeviation(reference, lag: best.lag) : measured
+        #else
+        let summary = query.spectralDeviation(reference, lag: best.lag)
+        #endif
+        guard let deviation = summary else { return .failure(.unusableQuery) }
         guard deviation.worst <= configuration.maxSpectralDeviation else {
+            #if PRISM_REPLAY_AUDIT
+            let rejected = deviation.bands.filter { abs($0.deltaDB) > configuration.maxSpectralDeviation }
+            return .failure(.spectralMismatch(frame: best.lag, deviation: deviation.worst, bands: rejected))
+            #else
             return .failure(.spectralMismatch(frame: best.lag, deviation: deviation.worst))
+            #endif
         }
         let level = query.levelDeviation(reference, lag: best.lag, clean: best.score >= 0.99) ?? 0
         guard level <= configuration.maxLevelDeviation else { return .failure(.levelMismatch(frame: best.lag, deviation: level)) }
@@ -458,7 +609,16 @@ private nonisolated struct Query {
     let scanIndices: [Int]
     let configuration: ReplayMatcher.Configuration
 
-    init?(_ query: [Float], reference: ReplayMatcher.Reference, configuration: ReplayMatcher.Configuration) {
+    #if PRISM_REPLAY_AUDIT
+    private(set) var diagnostics: ReplayMatcher.Diagnostics?
+    #endif
+
+    init?(_ query: [Float], reference: ReplayMatcher.Reference, configuration: ReplayMatcher.Configuration,
+          diagnostics: ReplayMatcher.Diagnostics? = nil) {
+        #if PRISM_REPLAY_AUDIT
+        diagnostics?.reset()
+        self.diagnostics = diagnostics
+        #endif
         guard query.count <= reference.frameCount else { return nil }
         let raw = Array(query.prefix(Int(configuration.maxAnalyzedQuery * reference.sampleRate)))
         guard raw.count > 2 * Whitening.reach + 64,
@@ -498,6 +658,11 @@ private nonisolated struct Query {
     /// Sign disagreements count zero crossings. Over a single sample they grow approximately
     /// linearly with distance, so the two adjacent scores estimate the fractional delay.
     func phaseAligned(_ reference: ReplayMatcher.Reference, lag: Int) -> Query? {
+        guard let delay = phaseDelay(reference, lag: lag) else { return nil }
+        return phaseAligned(reference, delay: delay)
+    }
+
+    func phaseDelay(_ reference: ReplayMatcher.Reference, lag: Int) -> Double? {
         let last = reference.frameCount - samples
         guard lag >= 0, lag <= last else { return nil }
         let center = correlation(reference, lag: lag)
@@ -506,7 +671,10 @@ private nonisolated struct Query {
         let right = lag < last ? correlation(reference, lag: lag + 1) : -1
         let fraction = (1 - center) / (2 - center - max(left, right))
         guard fraction <= 0.6 else { return nil }
-        let delay = Double(min(0.5, fraction)) * (left > right ? 1 : -1)
+        return Double(min(0.5, fraction)) * (left > right ? 1 : -1)
+    }
+
+    func phaseAligned(_ reference: ReplayMatcher.Reference, delay: Double) -> Query? {
         // Use linear interpolation at the edges where a full sinc kernel cannot fit.
         let half = 16
         let kernel = (-half...half).map { index -> Float in
@@ -524,7 +692,14 @@ private nonisolated struct Query {
         shifted.withUnsafeMutableBufferPointer { out in
             vDSP_conv(raw, 1, kernel, 1, out.baseAddress! + half, 1, vDSP_Length(samples - 2 * half), vDSP_Length(kernel.count))
         }
+        #if PRISM_REPLAY_AUDIT
+        diagnostics?.attempted = delay
+        var aligned = Query(shifted, reference: reference, configuration: configuration)
+        aligned?.diagnostics = diagnostics
+        return aligned
+        #else
         return Query(shifted, reference: reference, configuration: configuration)
+        #endif
     }
 
     /// Scans every lag over the scan words, returning the best `keep` peaks at least a main lobe apart.
@@ -629,6 +804,13 @@ private nonisolated struct Query {
         return picked
     }
 
+    struct BandSummary {
+        let worst, rms: Float
+        #if PRISM_REPLAY_AUDIT
+        var bands: [ReplayMatcher.BandDifference] = []
+        #endif
+    }
+
     /// Systematic band deviation in dB at `lag`, using the reference frames the query covers completely.
     ///
     /// For each frame, take the level difference in every band where the reference is within 40 dB of that
@@ -636,7 +818,7 @@ private nonisolated struct Query {
     /// changes during the query. Each band's median over time is its systematic deviation. Codec noise and
     /// timing jitter vary from frame to frame and mostly cancel in the medians. EQ, saturation, added noise or a
     /// second track shift a band consistently. Returns the worst band and the RMS over bands.
-    func spectralDeviation(_ reference: ReplayMatcher.Reference, lag: Int) -> (worst: Float, rms: Float)? {
+    func spectralDeviation(_ reference: ReplayMatcher.Reference, lag: Int) -> BandSummary? {
         let hop = reference.hop, window = reference.window, bands = Int(Spectrum.bands)
         guard samples >= window else { return nil }
         let first = (lag + hop - 1) / hop
@@ -665,10 +847,26 @@ private nonisolated struct Query {
             for (difference, band) in zip(frameDifferences, frameBands) { perBand[band].append(difference - offset) }
         }
         let minimumCells = min(3, frames)
-        let medians = perBand.filter { $0.count >= max(1, minimumCells) }.map(Self.median)
+        let indices = perBand.indices.filter { perBand[$0].count >= max(1, minimumCells) }
+        let medians = indices.map { Self.median(perBand[$0]) }
         guard !medians.isEmpty else { return nil }
         let worst = medians.reduce(0) { max($0, abs($1)) }
-        return (worst, (medians.reduce(0) { $0 + $1 * $1 } / Float(medians.count)).squareRoot())
+        let rms = (medians.reduce(0) { $0 + $1 * $1 } / Float(medians.count)).squareRoot()
+        #if PRISM_REPLAY_AUDIT
+        if diagnostics != nil || worst > configuration.maxSpectralDeviation {
+            let binHz = reference.sampleRate / Double(window)
+            let strongest = zip(indices, medians)
+                .sorted { abs($0.1) > abs($1.1) }.prefix(3)
+            let differences = strongest.map { band, delta in
+                let low = spectrum.edges[band]
+                let high = max(low + 1, spectrum.edges[band + 1])
+                return ReplayMatcher.BandDifference(lowerHz: Int((Double(low) * binHz).rounded()),
+                    upperHz: Int((Double(high) * binHz).rounded()), deltaDB: delta)
+            }
+            return BandSummary(worst: worst, rms: rms, bands: differences)
+        }
+        #endif
+        return BandSummary(worst: worst, rms: rms)
     }
 
     private static func median(_ values: [Float]) -> Float {
@@ -898,7 +1096,7 @@ private nonisolated struct Spectrum {
     private let log2n: vDSP_Length
     private let hann: [Float]
     /// FFT bin boundaries of the bands, log-spaced from 300 Hz to 8 kHz (or 45% of the rate).
-    private let edges: [Int]
+    let edges: [Int]
 
     static func windowLength(for sampleRate: Double) -> Int {
         var length = 256
