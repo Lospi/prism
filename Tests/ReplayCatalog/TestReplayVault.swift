@@ -1,11 +1,13 @@
 import CryptoKit
 import Foundation
+import Synchronization
 
 /// Test double with the production `ReplayVault` signature. It binds each file to its relative path with an HMAC
 /// instead of encrypting, which is enough to exercise path authentication, corruption and torn writes.
 nonisolated final class ReplayVault: Sendable {
     private let root: URL
     private let key = SymmetricKey(data: Data(repeating: 7, count: 32))
+    private let blockedWrites = Mutex(Set<String>())
 
     init(root: URL) throws {
         self.root = root
@@ -13,9 +15,14 @@ nonisolated final class ReplayVault: Sendable {
     }
 
     func write(_ data: Data, to path: String) throws {
+        guard !blockedWrites.withLock({ $0.contains(path) }) else { throw CocoaError(.fileWriteNoPermission) }
         let url = root.appendingPathComponent(path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try (tag(data, path) + data).write(to: url, options: .atomic)
+    }
+
+    func blockWrites(to paths: Set<String>) {
+        blockedWrites.withLock { $0 = paths }
     }
 
     func read(_ path: String) throws -> Data {

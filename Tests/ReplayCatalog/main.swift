@@ -65,7 +65,8 @@ func entry(
     ReplayEntry(
         id: id, source: source, trackID: track, title: "Title", artist: "Artist", model: "bs-roformer",
         weights: "w1", quality: "balanced", frames: 44_100, pinned: pinned, bytes: 1,
-        lastPlayed: Date(timeIntervalSince1970: 1_000 + played), createdAt: createdAt
+        lastPlayed: Date(timeIntervalSince1970: 1_000 + played), createdAt: createdAt,
+        completeTrackFrames: ReplayEntry.serviceSources.contains(source) ? 44_100 : nil
     )
 }
 
@@ -102,6 +103,28 @@ nonisolated struct LegacyExclusion: Codable {
     var trackID: String
 }
 
+nonisolated struct MigrationFixture: Codable {
+    nonisolated struct Job: Codable {
+        let entryID: UUID
+        let pendingDestination: UUID
+        let pendingReplacement: UUID?
+    }
+
+    var version = 1
+    var generation: UInt64 = 1
+    var entries: [ReplayEntry]
+    var exclusions: [LegacyExclusion] = []
+    var migrations: [Job]? = nil
+
+    func write(to vault: ReplayVault) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let data = try encoder.encode(self)
+        try vault.write(data, to: "catalog/manifest-\(generation % 2)")
+        return data
+    }
+}
+
 func manifestEntryIDs(in store: Store, slot: Int) -> Set<UUID>? {
     guard let data = try? store.vault.read("catalog/manifest-\(slot)") else { return nil }
     struct DecodedManifest: Decodable { var entries: [ReplayEntry] }
@@ -119,6 +142,81 @@ func test(_ name: String, _ body: () throws -> Void) {
         failures += 1
         print("  FAIL: unexpected error \(error)")
     }
+}
+
+test("Music EQ separates versions, pins and queued rebuilds across restarts") {
+    let s = try Store()
+    let legacy = entry(try s.stage(), source: appleMusic)
+    var flat = entry(try s.stage(), source: appleMusic, pinned: true)
+    flat.musicEQKey = "off"
+    var rock = entry(try s.stage(), source: appleMusic)
+    rock.musicEQKey = "rock"
+    for version in [legacy, flat, rock] { try s.catalog.commit(version, replacing: nil, limit: big) }
+    try s.catalog.queueRebuild(source: appleMusic, trackID: rock.trackID, model: rock.model, musicEQKey: "rock")
+    try s.reopen()
+    expect(s.ids == [legacy.id, flat.id, rock.id], "three variants retained")
+    expect(s.catalog.queuedRebuildIDs == [rock.id], "only the selected variant is queued")
+    expect(!s.catalog.rebuildQueued(source: appleMusic, trackID: flat.trackID, model: flat.model, musicEQKey: "off"),
+           "other EQ unaffected")
+    let summary = ReplayStorageSummary(s.catalog.entries, musicEQKey: "off")
+    expect(summary.storedSongs == 1 && summary.storedVersions == 3 && summary.readyVersions == 1,
+           "only matching EQ counts as ready")
+    expect(ReplayStorageSummary(s.catalog.entries).readyVersions == 0, "unknown EQ cannot play even legacy entries")
+    expect(entry(UUID(), source: spotify).matchesMusicEQ(nil), "Spotify ignores Music EQ")
+    var replacement = rock
+    replacement.id = try s.stage()
+    expectThrows(.invalidReplacement(flat.id)) {
+        try s.catalog.commit(replacement, replacing: flat.id, limit: big, rebuilding: true)
+    }
+    try s.catalog.invalidate(flat.id)
+    replacement.id = try s.stage()
+    try s.catalog.commit(replacement, replacing: rock.id, limit: big, rebuilding: true)
+    expect(s.catalog.entries.last?.pinned == false, "another EQ cannot inherit the deferred pin")
+    flat.id = try s.stage()
+    flat.pinned = false
+    try s.catalog.commit(flat, replacing: nil, limit: big)
+    expect(s.catalog.entries.last?.pinned == true, "matching EQ inherits the deferred pin")
+    expect(s.exists(legacy.id), "legacy data untouched")
+}
+
+test("model storage counts legacy songs without marking them ready") {
+    let now = Date()
+    let legacy = (1...6).map { index in
+        var version = entry(UUID(), source: appleMusic, track: "song-\(index)", createdAt: now)
+        version.model = "inst-hq3"
+        version.completeTrackFrames = nil
+        version.bytes = Int64(index) * 1_000_000
+        return version
+    }
+    var other = entry(UUID(), source: appleMusic, track: "song-1", createdAt: now)
+    other.musicEQKey = "off"
+    let entries = legacy + [other]
+    let hq = ReplayStorageSummary(entries, model: "inst-hq3", musicEQKey: "off", at: now)
+    expect(hq.storedSongs == 6 && hq.storedVersions == 6, "all six legacy songs are listed")
+    expect(hq.readySongs == 0 && hq.readyVersions == 0, "none have proof of completion")
+    expect(hq.bytes == 21_000_000, "bytes refer to the same six versions")
+    let sw = ReplayStorageSummary(entries, model: other.model, musicEQKey: "off", at: now)
+    expect(sw.storedSongs == 1 && sw.readySongs == 1 && sw.bytes == other.bytes, "independent model")
+    let all = ReplayStorageSummary(entries, musicEQKey: "off", at: now)
+    expect(all.storedSongs == 6 && all.storedVersions == 7, "one song across two models")
+    expect(all.readySongs == 1 && all.readyVersions == 1, "only the complete version can replay")
+    let empty = ReplayStorageSummary(entries, model: "absent", musicEQKey: "off", at: now)
+    expect(empty.storedSongs == 0 && empty.readySongs == 0 && empty.bytes == 0, "empty model")
+}
+
+test("songs are unique by source and track, even across duplicates and expiry") {
+    let now = Date()
+    var song = entry(UUID(), source: appleMusic, createdAt: now)
+    song.musicEQKey = "off"
+    var alternate = song
+    alternate.id = UUID()
+    alternate.model = "inst-hq3"
+    let expired = entry(UUID(), source: spotify, createdAt: now.addingTimeInterval(-week))
+    let local = entry(UUID(), source: "local", createdAt: nil)
+    let summary = ReplayStorageSummary([song, alternate, expired, local], musicEQKey: "off", at: now)
+    expect(summary.storedSongs == 3 && summary.storedVersions == 4, "distinct sources and versions")
+    expect(summary.readySongs == 2 && summary.readyVersions == 3, "only current songs are ready")
+    expect(summary.bytes == 4, "expired files still occupy space until removed")
 }
 
 test("commit persists and measures size") {
@@ -312,6 +410,74 @@ test("exclusions, clear, touch, pin and remove") {
     try s.catalog.clear(source: nil)
     expect(s.catalog.entries.isEmpty && !s.exists(x) && !s.exists(stray), "clear all removes entries and orphans")
     expect(!s.catalog.excluded(source: "spotify", trackID: "z"), "clear all removes exclusions")
+}
+
+test("Music truncation only admits candidates within the same second") {
+    let exact = 11_104_953 // 251.813 s
+    let whole = 11_069_100 // 251 s
+    expect(ReplayEntry.durationMatches(source: appleMusic, frames: exact, reported: whole), "truncated notification")
+    expect(ReplayEntry.durationMatches(source: appleMusic, frames: whole, reported: exact), "precise refresh")
+    expect(!ReplayEntry.durationMatches(source: spotify, frames: exact, reported: whole), "Spotify remains strict")
+    expect(!ReplayEntry.durationMatches(source: appleMusic, frames: exact, reported: whole + 1), "two precise readings")
+    expect(!ReplayEntry.durationMatches(source: appleMusic, frames: exact, reported: whole + 44_100), "next second")
+    expect(!ReplayEntry.durationMatches(source: appleMusic, frames: 0, reported: 44), "invalid reading")
+    expect(ReplayEntry.durationMatches(source: spotify, frames: exact, reported: exact + 44), "millisecond tolerance")
+}
+
+test("incomplete service writes never displace a complete recording") {
+    let s = try Store()
+    expect(entry(UUID(), source: "local").isComplete, "local needs no service evidence")
+    for source in [appleMusic, spotify] {
+        let good = entry(try s.stage(), source: source)
+        try s.catalog.commit(good, replacing: nil, limit: big)
+        for proof in [nil, 44_099, 44_101, 0, -1] as [Int?] {
+            var bad = entry(try s.stage(), source: source)
+            bad.completeTrackFrames = proof
+            if let proof, proof <= 0 { bad.frames = proof }
+            expect(!bad.isComplete, "unverified or invalid frame count")
+            expectThrows(.incomplete(bad.id)) { try s.catalog.commit(bad, replacing: good.id, limit: big) }
+            expect(!s.exists(bad.id) && s.exists(good.id), "only failed staging discarded")
+        }
+    }
+    try s.reopen()
+    expect(s.ids.count == 2 && s.catalog.entries.allSatisfy(\.isComplete), "complete proof persisted")
+}
+
+test("migration retains one complete compatible version per model and preserves its dates and pin") {
+    let s = try Store()
+    let created = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - day)
+    let good = entry(try s.stage(), source: appleMusic, played: 10, createdAt: created)
+    let duplicate = entry(try s.stage(), source: appleMusic, pinned: true, createdAt: created.addingTimeInterval(1))
+    var otherModel = entry(try s.stage(), source: appleMusic, createdAt: created)
+    otherModel.model = "hq"
+    var partial = entry(try s.stage(), source: appleMusic, track: "partial", pinned: true, createdAt: created)
+    partial.completeTrackFrames = nil
+    var incompatible = entry(try s.stage(), source: appleMusic, played: 20, createdAt: created)
+    incompatible.weights = "old"
+    let expired = entry(try s.stage(), source: appleMusic, track: "expired", createdAt: created.addingTimeInterval(-week))
+    let excluded = entry(try s.stage(), source: appleMusic, track: "excluded")
+    let missing = entry(UUID(), source: appleMusic, track: "missing")
+    let rejected = [duplicate, partial, incompatible, expired, excluded, missing]
+    let fixture = MigrationFixture(entries: [good, otherModel] + rejected,
+                                   exclusions: [LegacyExclusion(source: appleMusic, trackID: excluded.trackID)])
+    _ = try fixture.write(to: s.vault)
+    let journals = ["segments-v1", "local-resume"].map { s.root.appendingPathComponent($0) }
+    for journal in journals {
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
+    }
+
+    s.catalog = try ReplayCatalog(root: s.root, vault: s.vault) { $0.weights == "w1" }
+    expect(s.ids == [good.id, otherModel.id], "only compatible complete versions remain")
+    let migrated = s.catalog.entries[0]
+    expect(migrated.createdAt == created && migrated.lastPlayed == good.lastPlayed, "retained version keeps dates")
+    expect(migrated.pinned && !s.catalog.entries[1].pinned, "duplicate pin remains scoped")
+    expect(rejected.allSatisfy { !s.exists($0.id) }, "migration reclaimed rejected files")
+    expect(journals.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) }, "partial journals reclaimed")
+    expect(s.catalog.excluded(source: appleMusic, trackID: excluded.trackID), "migration retained exclusions")
+    let before = try (0...1).map { try s.vault.read("catalog/manifest-\($0)") }
+    try s.reopen()
+    let after = try (0...1).map { try s.vault.read("catalog/manifest-\($0)") }
+    expect(before == after && s.ids == [good.id, otherModel.id], "second open leaves both manifests untouched")
 }
 
 test("isExpired enforces fixed 7-day lifetime only for Apple Music and Spotify") {
@@ -602,15 +768,8 @@ test("legacy pending outputs are discarded while originals and existing versions
     other.model = "hq"
     var staged = other
     staged.id = try s.stage()
-    for item in [entry(old, pinned: true), other, staged] {
-        try s.catalog.commit(item, replacing: nil, limit: big)
-    }
-    let data = try s.vault.read("catalog/manifest-1")
-    var manifest = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-    manifest["migrations"] = [["id": UUID().uuidString, "entryID": old.uuidString,
-                               "model": "hq", "replace": true, "pendingDestination": staged.id.uuidString,
-                               "pendingReplacement": other.id.uuidString]]
-    try s.vault.write(JSONSerialization.data(withJSONObject: manifest), to: "catalog/manifest-1")
+    let job = MigrationFixture.Job(entryID: old, pendingDestination: staged.id, pendingReplacement: other.id)
+    _ = try MigrationFixture(entries: [entry(old, pinned: true), other, staged], migrations: [job]).write(to: s.vault)
     try s.reopen()
     expect(s.ids == [old, other.id], "both existing models kept")
     expect(s.exists(old) && s.exists(other.id) && !s.exists(staged.id), "only staged output discarded")
@@ -640,9 +799,9 @@ test("model versions share the budget and preserve individual pins and clears") 
     expect(s.ids == [old, latest] && !s.exists(second.id), "only unpinned version evicted")
     try s.stage(second.id)
     try s.catalog.commit(second, replacing: nil, limit: big)
-    try s.catalog.pinAll(second.id)
+    try s.catalog.pin(second.id)
     try s.reopen()
-    expect(s.catalog.entries.filter(\.pinned).map(\.id) == [old, second.id], "pin all versions for one song")
+    expect(s.catalog.entries.filter(\.pinned).map(\.id) == [old, second.id], "pins apply to individual versions")
     try s.catalog.clear(model: second.model)
     try s.reopen()
     expect(s.ids == [old, latest] && !s.exists(second.id), "clear one model only")
@@ -701,6 +860,116 @@ test("cross-model and lower quality replacement refused") {
         try s.catalog.commit(lesser, replacing: target.id, limit: big)
     }
     expect(!s.exists(lesser.id) && s.exists(target.id), "no downgrades")
+}
+
+test("failed migration preserves the original authenticated catalog and its audio") {
+    for blocked in ["catalog/migration", "catalog/manifest-0", "catalog/manifest-1"] {
+        let s = try Store()
+        let old = entry(try s.stage(), source: appleMusic)
+        var partial = entry(try s.stage(), source: appleMusic, track: "partial")
+        partial.completeTrackFrames = nil
+        let original = try MigrationFixture(entries: [old, partial]).write(to: s.vault)
+        let journal = s.root.appendingPathComponent("local-resume")
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
+
+        s.vault.blockWrites(to: [blocked])
+        do {
+            try s.reopen()
+            expect(false, "migration must surface failure at \(blocked)")
+        } catch CocoaError.fileWriteNoPermission {}
+        let onDisk = try s.vault.read("catalog/manifest-1")
+        expect(onDisk == original, "v1 remains unchanged after \(blocked)")
+        expect(s.exists(old.id) && s.exists(partial.id), "both recording directories survive failure")
+        expect(FileManager.default.fileExists(atPath: journal.path), "journal survives failure")
+
+        s.vault.blockWrites(to: [])
+        try s.reopen()
+        expect(s.ids == [old.id] && s.exists(old.id) && !s.exists(partial.id), "retry completes migration")
+        expect(!FileManager.default.fileExists(atPath: journal.path), "retry reclaims legacy journal")
+        for slot in 0...1 {
+            let migrated = try s.vault.read("catalog/manifest-\(slot)")
+            let manifest = try JSONSerialization.jsonObject(with: migrated) as! [String: Any]
+            expect(manifest["version"] as? Int == 2, "previous binary can reject migrated slot")
+        }
+    }
+}
+
+test("queued rebuild survives failures and replaces exactly one model at the chosen quality") {
+    let s = try Store()
+    let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+    let created = now.addingTimeInterval(-day)
+    var old = entry(try s.stage(), source: appleMusic, pinned: true, createdAt: created)
+    old.quality = "Studio"
+    var otherModel = entry(try s.stage(), source: appleMusic, pinned: true, createdAt: created)
+    otherModel.model = "hq"
+    try s.catalog.commit(old, replacing: nil, limit: big)
+    try s.catalog.commit(otherModel, replacing: nil, limit: big)
+    let budget = s.catalog.entries.reduce(Int64(0)) { $0 + $1.bytes }
+    let duplicate = entry(try s.stage(), source: appleMusic)
+    expectThrows(.versionExists(old.id)) { try s.catalog.commit(duplicate, replacing: nil, limit: big) }
+    let newID = try s.stage()
+    var rebuilt = entry(newID, source: appleMusic, createdAt: now)
+    rebuilt.quality = "Responsive"
+    expectThrows(.rebuildNotQueued) { try s.catalog.commit(rebuilt, replacing: old.id, limit: big, rebuilding: true) }
+
+    try s.catalog.queueRebuild(source: old.source, trackID: old.trackID, model: old.model)
+    try s.reopen()
+    expect(s.catalog.queuedRebuildIDs == [old.id], "request survives reopen and applies to one model")
+    rebuilt.id = try s.stage(samples: 16_384)
+    do {
+        try s.catalog.commit(rebuilt, replacing: old.id, limit: budget, rebuilding: true)
+        expect(false, "pins should leave insufficient space")
+    } catch ReplayCatalogError.insufficientSpace {}
+    expect(s.catalog.queuedRebuildIDs == [old.id] && s.exists(old.id) && !s.exists(rebuilt.id),
+           "capacity failure preserves queue and old version")
+
+    rebuilt.id = try s.stage()
+    s.vault.blockWrites(to: ["catalog/manifest-0", "catalog/manifest-1"])
+    do {
+        try s.catalog.commit(rebuilt, replacing: old.id, limit: big, rebuilding: true)
+        expect(false, "replacement manifest failure must surface")
+    } catch CocoaError.fileWriteNoPermission {}
+    s.vault.blockWrites(to: [])
+    try s.reopen()
+    expect(s.catalog.queuedRebuildIDs == [old.id] && s.exists(old.id) && !s.exists(rebuilt.id),
+           "manifest failure preserves the durable queue and old version")
+
+    rebuilt.id = try s.stage()
+    try s.catalog.commit(rebuilt, replacing: old.id, limit: big, rebuilding: true)
+    try s.reopen()
+    expect(s.catalog.queuedRebuildIDs.isEmpty && Set(s.ids) == [rebuilt.id, otherModel.id], "queue clears only after commit")
+    let saved = s.catalog.entries.first { $0.id == rebuilt.id }
+    expect(saved?.quality == "Responsive" && saved?.pinned == true, "manual quality and prior pin retained")
+    expect(saved?.createdAt == now && !s.exists(old.id), "fresh capture has its own expiry")
+}
+
+test("rebuild request survives expiration and an exclusion can be reversed") {
+    let s = try Store()
+    let old = entry(try s.stage(), source: appleMusic)
+    try s.catalog.commit(old, replacing: nil, limit: big)
+    try s.catalog.queueRebuild(source: old.source, trackID: old.trackID, model: old.model)
+    try s.catalog.expireServices(at: .now.addingTimeInterval(week + day))
+    try s.reopen()
+    expect(s.catalog.rebuildQueued(source: old.source, trackID: old.trackID, model: old.model) && !s.exists(old.id),
+           "expiry removes audio while retaining the queued rebuild")
+    let rebuilt = entry(try s.stage(), source: appleMusic)
+    try s.catalog.commit(rebuilt, replacing: nil, limit: big, rebuilding: true)
+    expect(!s.catalog.rebuildQueued(source: old.source, trackID: old.trackID, model: old.model),
+           "fresh version satisfies a request whose original expired")
+
+    try s.catalog.queueRebuild(source: old.source, trackID: old.trackID, model: old.model)
+    try s.catalog.exclude(source: old.source, trackID: old.trackID, title: "Saved Song", artist: "Saved Artist")
+    try s.reopen()
+    expect(!s.exists(rebuilt.id) && !s.catalog.rebuildQueued(source: old.source, trackID: old.trackID, model: old.model),
+           "exclude removes both saved audio and rebuild request")
+    expect(s.catalog.excludedSongs.first?.title == "Saved Song" && s.catalog.excludedSongs.first?.artist == "Saved Artist",
+           "exclusion retains display metadata")
+    try s.catalog.restore(source: old.source, trackID: old.trackID)
+    try s.reopen()
+    expect(s.catalog.excludedSongs.isEmpty && s.catalog.entries.isEmpty, "restore only lifts the restriction")
+    let later = entry(try s.stage(), source: appleMusic)
+    try s.catalog.commit(later, replacing: nil, limit: big)
+    expect(s.ids == [later.id], "restored track can be saved again")
 }
 
 print(failures == 0 ? "OK: \(checks) checks passed" : "FAILED: \(failures) of \(checks) checks")
