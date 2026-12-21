@@ -2,6 +2,9 @@
 
 # Prism
 
+> **Branch status**
+> Smart Cache is an experiment on hold. See the [investigation and known limitations](docs/smart-cache-investigation.md). This branch is unsuitable for merging into `next`.
+
 Take the vocals out of anything.
 
 Prism is a realtime stem-splitter for Mac, allowing you to take vocals out of any audio, as it plays. Turn the singer off in Spotify, Apple Music, YouTube or any app, and keep the song.
@@ -24,12 +27,13 @@ Every stem also has its own level, mute and solo.
 
 - Prism works with Spotify, Apple Music, YouTube, TIDAL, Deezer, Amazon Music, Safari and Chrome, or every sound your Mac makes with All Mac Audio.
 - It needs a one-time 700 MB download to split music. After that it works offline, and nothing you play is uploaded. It checks for updates once a day.
-- It plays a few seconds behind the original: about 3 seconds (Responsive), 5 (Balanced) or 8 (Studio).
+- BS-RoFormer typically plays about 3 seconds behind the original in Responsive, 5 in Balanced or 8 in Studio. Prism can wait longer when the Mac needs more time to separate the audio. It keeps your chosen preset.
 
 ## How it works
 
 - Prism taps the chosen app's audio (or the whole Mac's) with a Core Audio process tap, which mutes the original while Prism plays its own mix.
 - `Packages/StemSeparation` splits the stream into six stems on the GPU with MLX: BS-Roformer, run a few seconds behind real time by `StreamingSeparator`.
+- BS-RoFormer and Inst HQ3 learn from recent processing times on this Mac. Prism keeps separate estimates for each model, latency plan and power condition. It stores only timings and dates in preferences. Samples older than 30 days are ignored.
 - The mixer applies the preset and each stem's level, mute and solo, and plays the result.
 - On first run Prism downloads the public BS-Roformer SW checkpoint (699 MB), checks its SHA-256 and converts it to MLX weights in `~/Library/Application Support/Prism/Models`.
 

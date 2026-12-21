@@ -37,8 +37,20 @@ _Avoid_: Mix preset
 ### Replay
 
 **Smart Cache**:
-The listener’s local collection of reusable separated recordings.
-_Avoid_: Downloads, music library
+Prism’s optional feature for saving and reusing separated recordings on the listener’s device.
+_Avoid_: Instant Replay, downloads, music library
+
+**Caching**:
+Live processing during which Prism is attempting to save a complete version. The version becomes available only after a successful save.
+_Avoid_: Cached playback
+
+**Cached playback**:
+Playback in which the listener hears a mix made from previously saved stems.
+_Avoid_: Saved recording, cache lookup
+
+**Live processing**:
+Separation of incoming audio to produce the stems the listener hears during the current listen.
+_Avoid_: Cache miss, rebuild
 
 **Clean pass**:
 A complete listen from beginning to end with verified continuity and no contamination. A pause can preserve continuity.
@@ -48,30 +60,34 @@ _Avoid_: Listening session
 A verified match between the incoming recording and a specific playback position in a saved version.
 _Avoid_: Track match
 
+**Uninterrupted listen**:
+Playback of one track with one separation model until a track change, restart, seek or model switch. A pause followed by a resume at the same position continues the same listen.
+_Avoid_: Clean pass, listening session
+
 **Instant Replay**:
-The playback mode that minimizes delay on repeated listens while preserving audible content.
+The playback mode that minimizes delay on cached songs and allows a buffering pause when live processing resumes.
 _Avoid_: Zero-latency playback
 
 **Continuous Playback**:
-The playback mode that favors steady timing across cached and uncached tracks.
+The playback mode that keeps a consistent delay across cached and uncached tracks for the selected model and latency preset.
 _Avoid_: Guaranteed gapless playback
 
-**Quality upgrade**:
-Replacement of a saved separation with a higher-quality separation of the same recording from a later clean pass.
-_Avoid_: Mix change
+**Saved version**:
+The complete stems saved for a track from one source using one separation model.
+_Avoid_: Latency preset, mix preset
 
-**Pinned recording**:
-A saved recording protected from automatic eviction for space.
-_Avoid_: Permanent download
+**Rebuild**:
+A listener-requested replacement of a saved version during a later clean pass.
+_Avoid_: Automatic upgrade, model migration
+
+**Pinned version**:
+A saved version protected from automatic eviction for space until it expires or the listener unpins it.
+_Avoid_: Pinned song, permanent download
+
+**Excluded track**:
+A track the listener has chosen to keep out of Smart Cache across all models for its source.
+_Avoid_: Removed version
 
 **Local recording**:
 A DRM-free audio file the listener selects and has permission to process.
 _Avoid_: Subscription download
-
-**Provisional segment**:
-A portion of a recording retained for later comparison. It is ineligible for replay until independently verified.
-_Avoid_: Cache hit
-
-**Verified segment**:
-A portion whose recording and position have been confirmed on a separate pass. Confirmation covers only that portion.
-_Avoid_: Clean pass

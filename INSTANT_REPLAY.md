@@ -1,22 +1,44 @@
 # Prism Instant Replay
 
+> **Historical design and private beta behavior.** See the [Smart Cache specification and implementation plan](SMART_CACHE.md) for the approved redesign. Its decisions take precedence where the two documents differ. The distribution gates remain in effect.
+
 **18 December 2026 amendment** — [ADR 0006](docs/adr/0006-local-recordings-and-segments.md) adds user-selected DRM-free local files to Q1 and separate progressive segment validation to Q3. Complete entries still require full coverage. Q52 still applies independently to each subscription service.
 
-**Private service beta amendment · 18 December 2026**
+**Private service beta amendment · 19 December 2026**
 
-For user-authorized listening, the hardware-backed test build enables independent, default-off Apple Music and Spotify switches. It retains only already processed intervals under a seven-day maximum age including pins. An interval is a candidate for live acoustic verification, never evidence of complete track boundaries or entitlement. Service playback stays coupled to the selected source. Offline playback, export and prefetching are unavailable. This changes Q3 and Q52 for the private beta only. The original release gates below still apply to distribution. The permission drafts remain unsent.
+The opt-in Apple Music and Spotify beta now publishes only complete songs. A short cache hit could end in the middle of a song, forcing the live separator to buffer new input while the listener waited. Prism instead stages encrypted stems during one listen. It requires a fresh player position near the beginning, periodic playhead checks, a terminal event consistent with the song duration, and full input and output counts. The worker can finish the last queued samples after the player moves on. Pauses preserve staging only when the same timeline continues. Skipping, seeking, losing input, changing model or stopping Prism before completion discards staging. Prism never joins fragments from different listens.
+
+Player metadata and position checks are approximate. They cannot certify decoder boundaries. A missing position, early crossfade, duration mismatch or uncertain ending can prevent a save. Replay still requires acoustic verification. Older service versions without evidence of completion remain unavailable for replay. A later matching track ID and duration allow Prism to discard a clearly short version. A successful whole pass can replace an unverified version. Storage totals and stored song counts include every listed version. Ready for Replay counts only complete, unexpired versions. A song with multiple versions counts once in each applicable song total.
+
+Service entries retain the seven-day limit including pins. Offline playback, export and prefetching remain unavailable. The original release gates below still apply to distribution. The permission drafts remain unsent.
 
 On a repeat listen, Prism can reuse separated stems once it verifies the recording and position. The listener keeps control of the mix. Identification takes time, and earlier live processing may have left a delay. The promise is to remove the need for another separation pass on an ordinary hit.
 
 See the [glossary](GLOSSARY.md) and the decisions on [identity](docs/adr/0001-verify-recording-and-position.md), [storage](docs/adr/0002-store-complete-stems.md), [timing](docs/adr/0003-preserve-playback-timing.md), [Original](docs/adr/0004-limit-audio-retention.md) and [permissions](docs/adr/0005-gate-persistent-replay.md). Q numbers trace the 52 approved interview answers.
 
+## Apple Music song transitions
+
+With transitions off, Music can announce the next track before or after its first samples arrive. Prism uses two consistent moving playhead readings to estimate the start in retained audio. A distinct onset near that estimate can refine the boundary. When Music announces a track early, Prism excludes the preceding song’s queued samples from the new recording. A new track ID alone cannot close a song. Prism waits for the terminal notification and the full separated output. This recovery affects only what gets saved. It does not rewind playback.
+
+When Music has song transitions enabled (Crossfade or AutoMix), Prism temporarily uses Continuous Playback and keeps the separation model ready. Your saved preference stays unchanged. The tap receives both songs in one signal. Prism processes that blend live, keeps your mixer settings and can resume an existing complete version once the incoming recording matches. It skips new captures, rebuilds and upgrades in this mode, including for songs Music chooses to play without overlap. Turn off song transitions in Music before starting a full listen to save a new version.
+
+Both mixer windows show an amber warning when Apple Music caching is enabled and Music has transitions on. The warning names Crossfade and its duration or AutoMix when known. Collapse it to a footer icon in both windows, or expand How to disable for instructions. Prism never changes Music settings.
+
+Prism checks Music's preferences every two seconds while Music is selected, when a panel opens and on player notifications. It reads the master song transitions preference, with the legacy Crossfade preference as a fallback. These are best-effort hints. Near a song change a pause notification can be superseded within 180 ms. Explicit controls in Prism bypass that delay. Prism never starts Music in response to a pause or silence. If Music reports playback but stops advancing, check the player directly.
+
+## Music EQ compatibility
+
+Prism checks Music’s global EQ while monitoring Apple Music. With EQ on, each saved version records the preset name and a fingerprint of the preamp and ten band levels. EQ off has its own versions. Matching EQ is only a prerequisite. Prism still checks the incoming audio before and during replay. Turning EQ off can improve consistency.
+
+Changing EQ during a song interrupts caching and leaves that listen live. Start the song again to use the new setting. When Prism cannot read EQ it uses live processing. Earlier Apple Music versions without EQ information remain visible and count toward storage until removed or expired. They cannot replay. Pins and rebuild requests apply to a single model and EQ combination. Spotify and local files do not use Music’s EQ.
+
 ## Independent model versions · 19 December 2026
 
-The mixer uses the selected model. Switching keeps existing versions, shows the number of songs available for that model and falls back to live separation on a miss. A synchronized transition can blend the two cached versions when both verify against the incoming audio. The model still needs to load and the tap may restart. BS-RoFormer presets share one quality ladder. On a verified hit, a higher requested preset can replace a lower preset after processing the entire interval. A lower preset never automatically replaces a higher one.
+The mixer uses the selected model. Switching keeps existing versions, shows the number of songs available for that model and falls back to live separation on a miss. A synchronized transition can blend the two cached versions when both verify against the incoming audio. The model still needs to load and the tap may restart. BS-RoFormer presets share one quality ladder. On a verified hit, a higher requested preset can replace a lower preset after processing the entire song. A lower preset never automatically replaces a higher one.
 
 Settings → Cache counts songs by source and track ID and versions by stored entry. All versions share the same storage budget. Pinning normally protects one version. Pin All Versions applies to the versions already present. Clearing one model leaves the other model available. Weight changes invalidate incompatible versions on lookup while retaining applicable pin preferences.
 
-BS-RoFormer and Inst HQ3 separate the same recording differently. Matching the recording and timing cannot establish that a listener prefers one result. Switching models never schedules a conversion, transfers a pin or deletes a version. On a miss, the selected model processes the source and saves its own eligible interval. If storage fills, Prism evicts the least recently played unpinned versions across both models. Each service version expires seven days after its own creation, even if pinned. Upgrading the same model preserves the original deadline.
+BS-RoFormer and Inst HQ3 separate the same recording differently. Matching the recording and timing cannot establish that a listener prefers one result. Switching models never schedules a conversion, transfers a pin or deletes a version. On a miss, the selected model processes the source and can save its own complete version. If storage fills, Prism evicts the least recently played unpinned versions across both models. Each service version expires seven days after its own creation, even if pinned. Upgrading the same model preserves the original deadline.
 
 Local playback keeps the chosen file URL in memory while the file is loaded. Select another model and choose **Load with** to reuse or prepare that version from the file. Selecting a model alone starts no background processing. On opening an older catalog Prism cancels outstanding jobs, discards unfinished output and keeps the original and any completed versions that remain eligible. Already completed replacements cannot be undone.
 
